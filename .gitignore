@@ -1,0 +1,67 @@
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# Dependencies
+node_modules/
+vendor/
+
+# Expo & Web builds
+.expo/
+dist/
+dist-preview/
+web-build/
+expo-env.d.ts
+
+# Native & Signing Secrets
+/ios
+/android
+/build-apk
+.kotlin/
+*.orig.*
+*.apk
+*.aab
+*.keystore
+*.jks
+*.p8
+*.p12
+*.key
+*.pem
+*.crt
+*.mobileprovision
+
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+
+# Server Runtime Data, Databases, TLS Certs & APK Binaries
+server/data/
+server/certs/
+server/apk/
+server/start-sync.sh
+*.sqlite
+*.db
+
+# Logs, Cache & OS Junk Files
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.metro-health-check*
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+
+# Local IDE / AI Agent Config & Non-Code Deliverables
+.claude/
+CLAUDE.md
+AGENTS.md
+.opencodeignore
+opencode.json
+dokumen-prakerin/
+
+# Unused / Personal Reference Assets
+assets/33-Login & SignUp Form.zip
+assets/DAFTAR_HADIR_MANUAL_AGUSTUS_FULL.xlsx
+assets/pin-login-reference.png
+assets/header-bg.jpg
