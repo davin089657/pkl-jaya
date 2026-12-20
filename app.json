@@ -2,22 +2,30 @@
   "expo": {
     "name": "PKL JAYA",
     "slug": "aplikasi-magang",
-    "version": "1.0.1",
+    "version": "1.4.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Aplikasi menggunakan kamera depan untuk verifikasi wajah (Face ID) saat masuk atau mendaftar akun."
+        }
+      ],
       [
         "expo-image-picker",
         {
-          "photosPermission": "Aplikasi menggunakan foto dari galeri sebagai bukti laporan kegiatan harian."
+          "photosPermission": "Aplikasi menggunakan foto dari galeri sebagai bukti laporan kegiatan harian.",
+          "cameraPermission": "Aplikasi menggunakan kamera depan untuk verifikasi wajah saat masuk atau mendaftar akun."
         }
       ],
       [
         "expo-media-library",
         {
           "photosPermission": "Aplikasi menyimpan foto laporan ke galeri perangkat.",
-          "savePhotosPermission": "Aplikasi menyimpan foto laporan ke galeri perangkat."
+          "savePhotosPermission": "Aplikasi menyimpan foto laporan ke galeri perangkat.",
+          "granularPermissions": ["photo"]
         }
       ],
       [
@@ -39,7 +47,7 @@
     },
     "android": {
       "package": "com.itenas.aplikasimagang",
-      "versionCode": 4,
+      "versionCode": 19,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -50,6 +58,7 @@
       "permissions": [
         "android.permission.ACCESS_COARSE_LOCATION",
         "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.CAMERA",
         "android.permission.ACCESS_BACKGROUND_LOCATION",
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_LOCATION",
@@ -59,9 +68,7 @@
         "android.permission.READ_EXTERNAL_STORAGE",
         "android.permission.WRITE_EXTERNAL_STORAGE",
         "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
-        "android.permission.READ_MEDIA_IMAGES",
-        "android.permission.READ_MEDIA_VIDEO",
-        "android.permission.READ_MEDIA_AUDIO"
+        "android.permission.READ_MEDIA_IMAGES"
       ]
     },
     "web": {
@@ -74,7 +81,7 @@
       "display": "standalone"
     },
     "owner": "davindors-team",
-    "runtimeVersion": "1.0.1",
+    "runtimeVersion": "1.4.0",
     "updates": {
       "url": "https://u.expo.dev/4bb87310-d0eb-4c74-ab80-0405b1120179"
     },

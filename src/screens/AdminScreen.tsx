@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   StyleSheet,
@@ -16,13 +16,23 @@ import { Text, Card, Button } from 'react-native-paper';
 import { useNavigation } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import * as Location from 'expo-location';
 import { useThemeMode } from '../context/ThemeContext';
 import { useResponsive } from '../lib/responsive';
 import { getStoredToken } from '../lib/auth';
-import { getDefaultServerUrl } from '../lib/sync';
+import { getServerUrl, GeofenceZone } from '../lib/sync';
+import { getLocationPositionSafe, todayISO } from '../lib/geofence';
 import { showAlert } from '../lib/alert';
 import { GeofenceMapPreview } from '../components/GeofenceMapPreview';
+import {
+  fetchAdminLateNotifications,
+  fetchAdminSecurityAlerts,
+  formatLateDuration,
+  LateNotificationItem,
+  markAdminNotificationsRead,
+  markAdminSecurityAlertsRead,
+  notifyAdminOfNewLateArrivals,
+  SecurityAlertItem,
+} from '../lib/adminNotifications';
 
 const MONTHS = [
   { key: '1', label: 'Jan' },
@@ -40,7 +50,7 @@ const MONTHS = [
 ];
 
 const STATUS_OPTIONS = ['masuk', 'sekolah', 'izin', 'sakit', 'alpha', 'libur', 'custom'];
-const RADIUS_PRESETS = ['50', '100', '150', '300', '500'];
+const RADIUS_PRESETS = ['30', '50', '100', '150', '300', '500'];
 const PRIORITY_OPTIONS = ['Tinggi', 'Sedang', 'Rendah'];
 
 /** Ekstrak latitude & longitude dari link Google Maps atau teks koordinat bebas */
@@ -67,15 +77,19 @@ function parseCoordsFromText(raw: string): { lat: number; lng: number } | null {
 }
 const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
 
-function todayISO(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+function isValidCalendarISO(iso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  const [y, m, d] = iso.split('-').map((x) => parseInt(x, 10));
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
 }
 
 function offsetDaysISO(offset: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + offset);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const base = todayISO();
+  const [y, m, d] = base.split('-').map((x) => parseInt(x, 10));
+  const dt = new Date(y, m - 1, d + offset);
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
 }
 
 function getDefaultScheduleTimes(iso: string): { masuk: string; keluar: string } {
@@ -104,6 +118,9 @@ interface AdminUser {
   lastLoginAt: string | null;
   attendanceCount: number;
   reportCount: number;
+  faceEnrolled?: boolean;
+  faceEnrolledAt?: string | null;
+  facePhotoUrl?: string | null;
 }
 
 interface AdminEntry {
@@ -116,6 +133,8 @@ interface AdminEntry {
   jamKeluar: string;
   kegiatan: string;
   keterangan: string;
+  faceVerified?: boolean;
+  faceVerifiedTime?: string;
 }
 
 interface AdminReport {
@@ -128,6 +147,17 @@ interface AdminReport {
   desc?: string;
   image?: string | null;
 }
+
+interface EditableGeoZone {
+  id: string;
+  name: string;
+  lat: string;
+  lng: string;
+  radius: string;
+}
+
+const DEFAULT_GEO_LAT = '-0.146200';
+const DEFAULT_GEO_LNG = '109.403800';
 
 export default function AdminScreen() {
   const navigation = useNavigation<{ goBack: () => void }>();
@@ -142,10 +172,14 @@ export default function AdminScreen() {
   const [userData, setUserData] = useState<{ absensiEntries?: AdminEntry[]; reports?: AdminReport[] } | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [month, setMonth] = useState<string>(`${new Date().getMonth() + 1}`);
+  const [year, setYear] = useState<number>(new Date().getFullYear());
+  const selectUserSeqRef = useRef(0);
 
-  const [geoLat, setGeoLat] = useState('');
-  const [geoLng, setGeoLng] = useState('');
-  const [geoRadius, setGeoRadius] = useState('150');
+  const [geoZones, setGeoZones] = useState<EditableGeoZone[]>([
+    { id: 'loc_1', name: 'Kantor Utama', lat: '', lng: '', radius: '50' },
+  ]);
+  const [activeZoneId, setActiveZoneId] = useState<string>('loc_1');
+  const [mapDragging, setMapDragging] = useState(false);
   const [savingGeo, setSavingGeo] = useState(false);
   const [locatingGeo, setLocatingGeo] = useState(false);
   const [geoMsg, setGeoMsg] = useState('');
@@ -153,6 +187,34 @@ export default function AdminScreen() {
   const [placeQuery, setPlaceQuery] = useState('');
   const [searchingPlace, setSearchingPlace] = useState(false);
   const [placeResults, setPlaceResults] = useState<{ label: string; lat: string; lon: string }[]>([]);
+
+  const activeZone = useMemo(
+    () => geoZones.find((z) => z.id === activeZoneId) || geoZones[0],
+    [geoZones, activeZoneId]
+  );
+
+  const updateActiveZone = useCallback(
+    (patch: Partial<EditableGeoZone>) => {
+      setGeoZones((prev) =>
+        prev.map((z) => (z.id === (activeZone?.id || activeZoneId) ? { ...z, ...patch } : z))
+      );
+    },
+    [activeZone?.id, activeZoneId]
+  );
+
+  const parsedAllZones = useMemo<GeofenceZone[]>(
+    () =>
+      geoZones
+        .map((z) => ({
+          id: z.id,
+          name: z.name.trim() || 'Lokasi Magang',
+          lat: parseFloat(z.lat),
+          lng: parseFloat(z.lng),
+          radius: parseFloat(z.radius) || 100,
+        }))
+        .filter((z) => Number.isFinite(z.lat) && Number.isFinite(z.lng)),
+    [geoZones]
+  );
 
   const [entryModal, setEntryModal] = useState(false);
   const [entryTargetUser, setEntryTargetUser] = useState<AdminUser | null>(null);
@@ -181,18 +243,34 @@ export default function AdminScreen() {
   const [rDesc, setRDesc] = useState('');
   const [savingReport, setSavingReport] = useState(false);
 
+  const [lateNotifications, setLateNotifications] = useState<LateNotificationItem[]>([]);
+  const [lateCutoff, setLateCutoff] = useState('08:00');
+  const [lateUnreadCount, setLateUnreadCount] = useState(0);
+  const [lateTodayCount, setLateTodayCount] = useState(0);
+  const [lateFilter, setLateFilter] = useState<'today' | 'unread' | 'all'>('today');
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+  const [securityAlerts, setSecurityAlerts] = useState<SecurityAlertItem[]>([]);
+  const [securityUnreadCount, setSecurityUnreadCount] = useState(0);
+  const [resettingFaceSub, setResettingFaceSub] = useState<string | null>(null);
+
   const api = useCallback(async (path: string, method = 'GET', body?: any) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     try {
-      const token = await getStoredToken();
-      const res = await fetch(`${getDefaultServerUrl()}${path}`, {
+      const [base, token] = await Promise.all([getServerUrl(), getStoredToken()]);
+      if (!base) return { ok: false, json: null };
+      const res = await fetch(`${base}${path}`, {
         method,
         headers: { 'Content-Type': 'text/plain;charset=utf-8', 'X-Auth-Token': token || '' },
         body: body ? JSON.stringify(body) : undefined,
+        signal: ctrl.signal,
       });
       const json = await res.json().catch(() => null);
       return { ok: res.ok && json && json.ok !== false, json };
     } catch {
       return { ok: false, json: null };
+    } finally {
+      clearTimeout(timer);
     }
   }, []);
 
@@ -205,24 +283,150 @@ export default function AdminScreen() {
 
   const loadSettings = useCallback(async () => {
     const res = await api('/settings');
-    if (res.ok && res.json.geofence) {
-      const g = res.json.geofence;
-      setGeoLat(g.lat != null ? String(g.lat) : '');
-      setGeoLng(g.lng != null ? String(g.lng) : '');
-      setGeoRadius(g.radius != null ? String(g.radius) : '150');
+    if (res.ok) {
+      const rawList = Array.isArray(res.json?.geofences) && res.json.geofences.length > 0
+        ? res.json.geofences
+        : res.json?.geofence
+          ? [res.json.geofence]
+          : [];
+      if (rawList.length > 0) {
+        const mapped: EditableGeoZone[] = rawList.map((g: any, idx: number) => ({
+          id: typeof g?.id === 'string' && g.id.trim() ? g.id.trim() : `loc_${idx + 1}`,
+          name:
+            typeof g?.name === 'string' && g.name.trim()
+              ? g.name.trim()
+              : idx === 0
+                ? 'Kantor Utama'
+                : `Lokasi ${idx + 1}`,
+          lat: g?.lat != null ? String(g.lat) : '',
+          lng: g?.lng != null ? String(g.lng) : '',
+          radius: g?.radius != null ? String(g.radius) : idx === 0 ? '50' : '100',
+        }));
+        setGeoZones(mapped);
+        setActiveZoneId(mapped[0].id);
+      }
     }
   }, [api]);
+
+  const loadLateNotifications = useCallback(async () => {
+    const [res, sec] = await Promise.all([
+      fetchAdminLateNotifications(),
+      fetchAdminSecurityAlerts(),
+    ]);
+    if (res) {
+      setLateNotifications(res.notifications);
+      setLateCutoff(res.cutoff);
+      setLateUnreadCount(res.unreadCount);
+      setLateTodayCount(res.todayLateCount);
+      notifyAdminOfNewLateArrivals(res.notifications).catch(() => {});
+    }
+    if (sec) {
+      setSecurityAlerts(sec.alerts);
+      setSecurityUnreadCount(sec.unreadCount);
+    }
+  }, []);
+
+  const handleMarkSecurityAllRead = async () => {
+    const updated = await markAdminSecurityAlertsRead({ all: true });
+    if (updated) {
+      setSecurityAlerts(updated.alerts);
+      setSecurityUnreadCount(updated.unreadCount);
+    }
+  };
+
+  const handleResetUserFace = (u: AdminUser) => {
+    showAlert(
+      'Reset Verifikasi Wajah?',
+      `Wajah terdaftar milik ${u.name || u.email} akan dihapus sehingga peserta diminta mendaftarkan wajah baru saat login berikutnya.`,
+      [
+        { text: 'Batal', style: 'cancel' },
+        {
+          text: 'Reset Wajah',
+          style: 'destructive',
+          onPress: async () => {
+            setResettingFaceSub(u.sub);
+            const res = await api('/admin/reset-face', 'POST', { sub: u.sub });
+            setResettingFaceSub(null);
+            if (!res.ok) {
+              showAlert('Gagal', res.json?.error || 'Tidak dapat mereset wajah peserta.');
+              return;
+            }
+            setUsers((prev) =>
+              prev.map((x) => (x.sub === u.sub ? { ...x, faceEnrolled: false, faceEnrolledAt: null } : x))
+            );
+            if (selected && selected.sub === u.sub) {
+              setSelected({ ...selected, faceEnrolled: false, faceEnrolledAt: null });
+            }
+            showAlert('Berhasil', `Data wajah ${u.name || u.email} telah direset.`);
+          },
+        },
+      ]
+    );
+  };
+
+  const handleMarkLateRead = async (item: LateNotificationItem) => {
+    if (!item.read) {
+      const updated = await markAdminNotificationsRead({ id: item.id });
+      if (updated) {
+        setLateNotifications(updated.notifications);
+        setLateUnreadCount(updated.unreadCount);
+        setLateTodayCount(updated.todayLateCount);
+      }
+    }
+    const targetUser = users.find((u) => u.sub === item.sub);
+    if (targetUser) {
+      if (item.date && item.date.includes('-')) {
+        const [yStr, mStr] = item.date.split('-');
+        const yNum = parseInt(yStr, 10);
+        const mNum = parseInt(mStr, 10);
+        if (!isNaN(yNum)) setYear(yNum);
+        if (!isNaN(mNum)) setMonth(String(mNum));
+      }
+      setTab('absensi');
+      selectUser(targetUser);
+    }
+  };
+
+  const handleMarkAllLateRead = async () => {
+    setMarkingAllRead(true);
+    const updated = await markAdminNotificationsRead({ all: true });
+    setMarkingAllRead(false);
+    if (updated) {
+      setLateNotifications(updated.notifications);
+      setLateUnreadCount(updated.unreadCount);
+      setLateTodayCount(updated.todayLateCount);
+    }
+  };
 
   useEffect(() => {
     loadUsers();
     loadSettings();
-  }, [loadUsers, loadSettings]);
+    loadLateNotifications();
+    const timer = setInterval(loadLateNotifications, 30000);
+    return () => clearInterval(timer);
+  }, [loadUsers, loadSettings, loadLateNotifications]);
+
+  const todayLateBySub = useMemo(() => {
+    const map = new Map<string, LateNotificationItem>();
+    for (const item of lateNotifications) {
+      if (item.isToday) map.set(item.sub, item);
+    }
+    return map;
+  }, [lateNotifications]);
+
+  const visibleLateNotifications = useMemo(() => {
+    if (lateFilter === 'today') return lateNotifications.filter((n) => n.isToday);
+    if (lateFilter === 'unread') return lateNotifications.filter((n) => !n.read);
+    return lateNotifications.slice(0, 30);
+  }, [lateNotifications, lateFilter]);
 
   const selectUser = async (u: AdminUser) => {
+    const seq = ++selectUserSeqRef.current;
     setSelected(u);
     setUserData(null);
     setLoadingData(true);
     const res = await api(`/admin/user-data?sub=${encodeURIComponent(u.sub)}`);
+    if (selectUserSeqRef.current !== seq) return;
     if (res.ok) {
       setUserData({ absensiEntries: res.json.absensiEntries || [], reports: res.json.reports || [] });
     }
@@ -243,39 +447,113 @@ export default function AdminScreen() {
   const monthEntries = useMemo(() => {
     const list = userData?.absensiEntries || [];
     return list
-      .filter((e) => e.date && e.date.includes('-') && parseInt(e.date.split('-')[1], 10) === parseInt(month, 10))
-      .sort((a, b) => a.date.localeCompare(b.date));
-  }, [userData, month]);
+      .filter((e) => {
+        if (!e?.date || !e.date.includes('-')) return false;
+        const [y, m] = e.date.split('-').map((x) => parseInt(x, 10));
+        return y === year && m === parseInt(month, 10);
+      })
+      .sort((a, b) => b.date.localeCompare(a.date));
+  }, [userData, month, year]);
 
-  const saveGeofence = async () => {
-    const lat = parseFloat(geoLat);
-    const lng = parseFloat(geoLng);
-    const radius = parseFloat(geoRadius);
-    if (!isFinite(lat) || !isFinite(lng)) {
-      setGeoMsg('Latitude dan longitude harus berupa angka.');
+  const handleAddGeoZone = () => {
+    if (geoZones.length >= 20) {
+      setGeoMsg('Maksimal 20 lokasi geofence.');
       return;
     }
+    const baseLat = parseFloat(activeZone?.lat || '');
+    const baseLng = parseFloat(activeZone?.lng || '');
+    const nextIdx = geoZones.length + 1;
+    const newId = `loc_${Date.now().toString(36)}_${nextIdx}`;
+    const defaultName = nextIdx === 2 ? 'Terminal Bandara' : `Lokasi ${nextIdx}`;
+    const nextLat = Number.isFinite(baseLat) ? (baseLat + 0.0012).toFixed(6) : DEFAULT_GEO_LAT;
+    const nextLng = Number.isFinite(baseLng) ? (baseLng + 0.0012).toFixed(6) : DEFAULT_GEO_LNG;
+    const newZone: EditableGeoZone = {
+      id: newId,
+      name: defaultName,
+      lat: nextLat,
+      lng: nextLng,
+      radius: nextIdx === 2 ? '100' : '100',
+    };
+    setGeoZones((prev) => [...prev, newZone]);
+    setActiveZoneId(newId);
+    setGeoLinkInput('');
+    setGeoMsg(`Titik baru "${defaultName}" ditambahkan. Geser peta ke lokasi tujuan lalu klik Simpan Semua Lokasi.`);
+  };
+
+  const handleRemoveActiveZone = () => {
+    if (geoZones.length <= 1 || !activeZone) return;
+    const remaining = geoZones.filter((z) => z.id !== activeZone.id);
+    setGeoZones(remaining);
+    setActiveZoneId(remaining[0].id);
+    setGeoMsg(`Lokasi "${activeZone.name}" dihapus dari daftar. Klik Simpan Semua Lokasi untuk menerapkan.`);
+  };
+
+  const saveGeofence = async () => {
+    const payloadZones: GeofenceZone[] = [];
+    for (let i = 0; i < geoZones.length; i++) {
+      const z = geoZones[i];
+      const lat = parseFloat(z.lat);
+      const lng = parseFloat(z.lng);
+      const radius = parseFloat(z.radius);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        setActiveZoneId(z.id);
+        setGeoMsg(`Koordinat untuk "${z.name || `Lokasi ${i + 1}`}" tidak valid (lat -90..90, lng -180..180).`);
+        return;
+      }
+      payloadZones.push({
+        id: z.id,
+        name: z.name.trim() || (i === 0 ? 'Kantor Utama' : `Lokasi ${i + 1}`),
+        lat,
+        lng,
+        radius: Number.isFinite(radius) && radius > 0 ? Math.min(5000, Math.max(10, Math.round(radius))) : 100,
+      });
+    }
     setSavingGeo(true);
-    const res = await api('/admin/settings', 'POST', { geofence: { lat, lng, radius: isFinite(radius) && radius > 0 ? radius : 150 } });
+    const res = await api('/admin/settings', 'POST', {
+      geofence: payloadZones[0],
+      geofences: payloadZones,
+    });
     setSavingGeo(false);
-    setGeoMsg(res.ok ? 'Lokasi geofence tersimpan.' : 'Gagal menyimpan lokasi.');
+    if (res.ok && Array.isArray(res.json?.geofences)) {
+      const synced: EditableGeoZone[] = res.json.geofences.map((g: any, idx: number) => ({
+        id: g.id || `loc_${idx + 1}`,
+        name: g.name || `Lokasi ${idx + 1}`,
+        lat: String(g.lat),
+        lng: String(g.lng),
+        radius: String(g.radius),
+      }));
+      setGeoZones(synced);
+      if (!synced.some((s) => s.id === activeZoneId) && synced[0]) {
+        setActiveZoneId(synced[0].id);
+      }
+      setGeoMsg(`Berhasil menyimpan ${synced.length} lokasi geofence aktif.`);
+    } else {
+      setGeoMsg(res.json?.error || 'Gagal menyimpan lokasi geofence.');
+    }
   };
 
   const handleUseCurrentLocation = async () => {
     setLocatingGeo(true);
     setGeoMsg('Mengambil lokasi GPS perangkat Anda...');
     try {
-      const perm = await Location.requestForegroundPermissionsAsync();
-      if (perm.status !== 'granted') {
-        setGeoMsg('Izin lokasi ditolak. Aktifkan izin lokasi di browser/HP Anda.');
+      const loc = await getLocationPositionSafe(true);
+      if (!loc.ok) {
+        setGeoMsg(
+          loc.reason === 'denied'
+            ? 'Izin lokasi ditolak. Aktifkan izin lokasi di browser/HP Anda.'
+            : loc.reason === 'services_off'
+              ? 'GPS / Lokasi perangkat belum aktif. Nyalakan GPS terlebih dahulu.'
+              : 'Gagal mengambil GPS. Anda bisa geser peta, cari nama tempat, atau tempel link Google Maps.'
+        );
         return;
       }
-      const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-      setGeoLat(pos.coords.latitude.toFixed(6));
-      setGeoLng(pos.coords.longitude.toFixed(6));
-      setGeoMsg('Lokasi GPS Anda berhasil diambil! Periksa pratinjau lalu klik Simpan Lokasi.');
+      updateActiveZone({
+        lat: loc.latitude.toFixed(6),
+        lng: loc.longitude.toFixed(6),
+      });
+      setGeoMsg(`GPS perangkat dipasang ke "${activeZone?.name || 'Lokasi'}". Geser peta jika perlu lalu klik Simpan.`);
     } catch {
-      setGeoMsg('Gagal mengambil GPS. Anda bisa tempel link Google Maps atau cari nama tempat.');
+      setGeoMsg('Gagal mengambil GPS. Anda bisa geser peta, cari nama tempat, atau tempel link Google Maps.');
     } finally {
       setLocatingGeo(false);
     }
@@ -285,9 +563,11 @@ export default function AdminScreen() {
     setGeoLinkInput(text);
     const parsed = parseCoordsFromText(text);
     if (parsed) {
-      setGeoLat(parsed.lat.toFixed(6));
-      setGeoLng(parsed.lng.toFixed(6));
-      setGeoMsg(`Koordinat otomatis terdeteksi (${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}). Klik Simpan Lokasi.`);
+      updateActiveZone({
+        lat: parsed.lat.toFixed(6),
+        lng: parsed.lng.toFixed(6),
+      });
+      setGeoMsg(`Koordinat otomatis dipasang ke "${activeZone?.name || 'Lokasi'}" (${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}).`);
     }
   };
 
@@ -297,10 +577,23 @@ export default function AdminScreen() {
     setSearchingPlace(true);
     setPlaceResults([]);
     setGeoMsg('');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
     try {
       const url = `https://nominatim.openstreetmap.org/search?format=json&limit=4&q=${encodeURIComponent(q)}`;
-      const res = await fetch(url, { headers: { Accept: 'application/json' } });
-      const data = await res.json();
+      const res = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+          'Accept-Language': 'id',
+          ...(Platform.OS !== 'web' ? { 'User-Agent': 'PKLJayaApp/1.3.8 (https://pkljaya.my.id)' } : {}),
+        },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        setGeoMsg('Layanan pencarian peta sedang sibuk. Coba lagi sebentar atau tempel link Google Maps.');
+        return;
+      }
+      const data = await res.json().catch(() => null);
       if (Array.isArray(data) && data.length > 0) {
         setPlaceResults(
           data.map((d: any) => ({
@@ -315,13 +608,14 @@ export default function AdminScreen() {
     } catch {
       setGeoMsg('Gagal mencari tempat (periksa koneksi internet). Anda bisa tempel link Google Maps.');
     } finally {
+      clearTimeout(timer);
       setSearchingPlace(false);
     }
   };
 
   const openGoogleMapsPreview = () => {
-    const lat = parseFloat(geoLat);
-    const lng = parseFloat(geoLng);
+    const lat = parseFloat(activeZone?.lat || '');
+    const lng = parseFloat(activeZone?.lng || '');
     if (!isFinite(lat) || !isFinite(lng)) return;
     const url = `https://www.google.com/maps?q=${lat},${lng}`;
     if (Platform.OS === 'web' && typeof window !== 'undefined') {
@@ -365,8 +659,8 @@ export default function AdminScreen() {
     const target = entryTargetUser || selected;
     if (!target) return;
     const cleanDate = eDate.trim();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
-      return showAlert('Tanggal tidak valid', 'Gunakan format YYYY-MM-DD (contoh: 2026-12-01).');
+    if (!isValidCalendarISO(cleanDate)) {
+      return showAlert('Tanggal tidak valid', 'Gunakan tanggal kalender valid format YYYY-MM-DD (contoh: 2026-12-01).');
     }
     setSavingEntry(true);
     const payloadEntry: AdminEntry = {
@@ -391,12 +685,16 @@ export default function AdminScreen() {
     const nextEntries: AdminEntry[] = Array.isArray(res.json?.entries) ? res.json.entries : [];
     if (selected && selected.sub === target.sub) {
       setUserData((prev) => ({ ...(prev || {}), absensiEntries: nextEntries }));
-      const entryMonth = String(parseInt(cleanDate.split('-')[1], 10));
-      if (entryMonth && entryMonth !== 'NaN') setMonth(entryMonth);
+      const [yStr, mStr] = cleanDate.split('-');
+      const yNum = parseInt(yStr, 10);
+      const mNum = parseInt(mStr, 10);
+      if (!isNaN(yNum)) setYear(yNum);
+      if (!isNaN(mNum)) setMonth(String(mNum));
     }
     setUsers((prev) =>
       prev.map((u) => (u.sub === target.sub ? { ...u, attendanceCount: nextEntries.length } : u))
     );
+    loadLateNotifications();
     setEntryModal(false);
     showAlert(
       editEntryId ? 'Absensi Diperbarui' : 'Absensi Berhasil Dibuat',
@@ -404,19 +702,33 @@ export default function AdminScreen() {
     );
   };
 
-  const deleteEntry = async () => {
+  const deleteEntry = () => {
     const target = entryTargetUser || selected;
     if (!target || !editEntryId || !userData) return;
-    setSavingEntry(true);
-    const remaining = (userData.absensiEntries || []).filter((e) => String(e.id) !== String(editEntryId));
-    const res = await api('/admin/update-attendance', 'POST', { sub: target.sub, entries: remaining });
-    setSavingEntry(false);
-    if (!res.ok) return showAlert('Gagal', 'Tidak dapat menghapus absensi.');
-    setUserData({ ...userData, absensiEntries: remaining });
-    setUsers((prev) =>
-      prev.map((u) => (u.sub === target.sub ? { ...u, attendanceCount: remaining.length } : u))
+    showAlert(
+      'Hapus Absensi?',
+      `Hapus catatan absensi tanggal ${formatDate(eDate)} milik ${target.name || target.email || 'peserta'}?`,
+      [
+        { text: 'Batal', style: 'cancel' },
+        {
+          text: 'Hapus',
+          style: 'destructive',
+          onPress: async () => {
+            setSavingEntry(true);
+            const remaining = (userData.absensiEntries || []).filter((e) => String(e.id) !== String(editEntryId));
+            const res = await api('/admin/update-attendance', 'POST', { sub: target.sub, entries: remaining });
+            setSavingEntry(false);
+            if (!res.ok) return showAlert('Gagal', 'Tidak dapat menghapus absensi.');
+            setUserData({ ...userData, absensiEntries: remaining });
+            setUsers((prev) =>
+              prev.map((u) => (u.sub === target.sub ? { ...u, attendanceCount: remaining.length } : u))
+            );
+            loadLateNotifications();
+            setEntryModal(false);
+          },
+        },
+      ]
     );
-    setEntryModal(false);
   };
 
   const handleCreateUser = async (openAbsenAfter = true) => {
@@ -494,6 +806,18 @@ export default function AdminScreen() {
                       <Text style={{ color: '#B45309', fontSize: 9.5, fontWeight: '700' }}>BELUM LOGIN</Text>
                     </View>
                   )}
+                  {todayLateBySub.has(item.sub) && (
+                    <View style={[styles.roleBadge, { backgroundColor: '#EF444422', borderColor: '#EF444466' }]}>
+                      <Text style={{ color: '#DC2626', fontSize: 9.5, fontWeight: '700' }}>
+                        TELAT {todayLateBySub.get(item.sub)?.jamRealtimeMasuk}
+                      </Text>
+                    </View>
+                  )}
+                  {item.role !== 'admin' && item.faceEnrolled && (
+                    <View style={[styles.roleBadge, { backgroundColor: '#10B98120', borderColor: '#10B98155' }]}>
+                      <Text style={{ color: '#059669', fontSize: 9.5, fontWeight: '700' }}>WAJAH OK</Text>
+                    </View>
+                  )}
                 </View>
                 <Text style={[styles.userSub, { color: theme.textSecondary }]} numberOfLines={1}>
                   {item.email || (item.username ? '@' + item.username : item.sub)}
@@ -529,11 +853,30 @@ export default function AdminScreen() {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: theme.background }]} edges={['top']}>
         <View style={[styles.headerBar, { backgroundColor: theme.surface, borderBottomColor: theme.border }]}>
-          <Pressable onPress={() => setSelected(null)} hitSlop={8} style={styles.backButton}>
+          <Pressable
+            onPress={() => {
+              selectUserSeqRef.current += 1;
+              setSelected(null);
+            }}
+            hitSlop={8}
+            style={styles.backButton}
+          >
             <Ionicons name="arrow-back" size={22} color={theme.primary} />
           </Pressable>
           <Ionicons name="shield-checkmark" size={20} color={theme.primary} />
           <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>{headerTitle}</Text>
+          {selected.role !== 'admin' && selected.faceEnrolled && (
+            <Pressable
+              onPress={() => handleResetUserFace(selected)}
+              disabled={resettingFaceSub === selected.sub}
+              style={[styles.resetFaceHeaderBtn, { borderColor: '#F59E0B88' }]}
+            >
+              <Ionicons name="scan-outline" size={13} color="#D97706" />
+              <Text style={{ color: '#D97706', fontSize: 11, fontWeight: '700' }}>
+                {resettingFaceSub === selected.sub ? 'Reset...' : 'Reset Wajah'}
+              </Text>
+            </Pressable>
+          )}
         </View>
 
         <View style={[styles.tabRow, { paddingHorizontal: horizontalPadding }]}>
@@ -557,6 +900,42 @@ export default function AdminScreen() {
           <View style={styles.center}><ActivityIndicator color={theme.primary} /></View>
         ) : tab === 'absensi' ? (
           <>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 12,
+                paddingHorizontal: horizontalPadding,
+                marginBottom: 6,
+              }}
+            >
+              <Pressable
+                onPress={() => setYear((y) => y - 1)}
+                style={{
+                  borderWidth: 1,
+                  borderColor: theme.border,
+                  backgroundColor: theme.card,
+                  borderRadius: 8,
+                  padding: 4,
+                }}
+              >
+                <Ionicons name="chevron-back" size={15} color={theme.primary} />
+              </Pressable>
+              <Text style={{ fontSize: 13.5, fontWeight: '700', color: theme.text }}>{year}</Text>
+              <Pressable
+                onPress={() => setYear((y) => y + 1)}
+                style={{
+                  borderWidth: 1,
+                  borderColor: theme.border,
+                  backgroundColor: theme.card,
+                  borderRadius: 8,
+                  padding: 4,
+                }}
+              >
+                <Ionicons name="chevron-forward" size={15} color={theme.primary} />
+              </Pressable>
+            </View>
             <View style={[styles.monthWrap, { paddingHorizontal: horizontalPadding }]}>
               {MONTHS.map((m) => {
                 const active = month === m.key;
@@ -592,8 +971,32 @@ export default function AdminScreen() {
                   <Card.Content>
                     <View style={styles.entryHeader}>
                       <Text style={[styles.entryDate, { color: theme.text }]}>{formatDate(item.date)}</Text>
-                      <View style={[styles.statusChip, { backgroundColor: theme.primarySoft, borderColor: theme.border }]}>
-                        <Text style={{ fontSize: 10, fontWeight: '700', color: theme.primary }}>{(item.status || 'masuk').toUpperCase()}</Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                        {(!item.status || item.status === 'masuk') && (
+                          <View
+                            style={[
+                              styles.statusChip,
+                              item.faceVerified
+                                ? { backgroundColor: '#DCFCE7', borderColor: '#86EFAC' }
+                                : { backgroundColor: '#FEF3C7', borderColor: '#FDE68A' },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: '800',
+                                color: item.faceVerified ? '#15803D' : '#B45309',
+                              }}
+                            >
+                              {item.faceVerified
+                                ? `WAJAH ✓${item.faceVerifiedTime ? ` ${item.faceVerifiedTime}` : ''}`
+                                : 'BELUM VERIF WAJAH'}
+                            </Text>
+                          </View>
+                        )}
+                        <View style={[styles.statusChip, { backgroundColor: theme.primarySoft, borderColor: theme.border }]}>
+                          <Text style={{ fontSize: 10, fontWeight: '700', color: theme.primary }}>{(item.status || 'masuk').toUpperCase()}</Text>
+                        </View>
                       </View>
                     </View>
                     <Text style={[styles.entryMeta, { color: theme.textSecondary }]}>
@@ -680,12 +1083,20 @@ export default function AdminScreen() {
         </Pressable>
         <Ionicons name="shield-checkmark" size={20} color={theme.primary} />
         <Text style={[styles.headerTitle, { color: theme.text }]}>Kelola Pengguna</Text>
-        <Pressable onPress={loadUsers} hitSlop={8} style={styles.refreshBtn}>
+        <Pressable
+          onPress={() => {
+            loadUsers();
+            loadLateNotifications();
+          }}
+          hitSlop={8}
+          style={styles.refreshBtn}
+        >
           <Ionicons name="refresh" size={20} color={theme.primary} />
         </Pressable>
       </View>
 
       <ScrollView
+        scrollEnabled={!mapDragging}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingBottom: 40 }}
@@ -702,6 +1113,249 @@ export default function AdminScreen() {
           />
         </View>
 
+        {/* Notifikasi Siswa Telat Masuk (> 08:00 WIB) */}
+        <Card
+          style={[
+            styles.geoCard,
+            {
+              backgroundColor: theme.card,
+              borderWidth: lateUnreadCount > 0 ? 1 : 0,
+              borderColor: isDark ? 'rgba(248, 113, 113, 0.45)' : '#FECACA',
+            },
+          ]}
+        >
+          <Card.Content>
+            <View style={styles.geoHeaderRow}>
+              <View
+                style={[
+                  styles.geoIconBadge,
+                  { backgroundColor: isDark ? 'rgba(239, 68, 68, 0.2)' : '#FEE2E2' },
+                ]}
+              >
+                <Ionicons name="notifications" size={18} color="#DC2626" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <Text style={[styles.geoTitle, { color: theme.text }]}>
+                    Notifikasi Siswa Telat (&gt; {lateCutoff} WIB)
+                  </Text>
+                  {lateUnreadCount > 0 && (
+                    <View style={styles.lateCountPill}>
+                      <Text style={styles.lateCountPillText}>{lateUnreadCount} baru</Text>
+                    </View>
+                  )}
+                </View>
+                <Text style={[styles.geoHint, { color: theme.textSecondary, marginBottom: 0 }]}>
+                  Otomatis mendeteksi siswa yang absen masuk lewat dari pukul {lateCutoff} WIB.
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.lateFilterRow}>
+              {(
+                [
+                  { key: 'today', label: `Hari Ini (${lateTodayCount})` },
+                  { key: 'unread', label: `Belum Dibaca (${lateUnreadCount})` },
+                  { key: 'all', label: `Semua (${lateNotifications.length})` },
+                ] as const
+              ).map((f) => {
+                const active = lateFilter === f.key;
+                return (
+                  <Pressable
+                    key={f.key}
+                    onPress={() => setLateFilter(f.key)}
+                    style={[
+                      styles.lateFilterChip,
+                      {
+                        backgroundColor: active ? '#DC2626' : theme.inputBg,
+                        borderColor: active ? '#DC2626' : theme.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? '#fff' : theme.textSecondary,
+                        fontSize: 11,
+                        fontWeight: '700',
+                      }}
+                    >
+                      {f.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+              {lateUnreadCount > 0 && (
+                <Pressable
+                  onPress={handleMarkAllLateRead}
+                  disabled={markingAllRead}
+                  style={[styles.lateMarkAllBtn, { borderColor: theme.border }]}
+                >
+                  <Ionicons name="checkmark-done" size={13} color={theme.primary} />
+                  <Text style={{ fontSize: 11, fontWeight: '700', color: theme.primary }}>
+                    {markingAllRead ? 'Menyimpan...' : 'Tandai Dibaca'}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+
+            {visibleLateNotifications.length === 0 ? (
+              <View style={[styles.lateEmptyBox, { backgroundColor: theme.background, borderColor: theme.border }]}>
+                <Ionicons name="checkmark-circle" size={18} color={theme.success} />
+                <Text style={{ fontSize: 12, color: theme.textSecondary, flex: 1 }}>
+                  {lateFilter === 'today'
+                    ? `Belum ada siswa yang telat lewat jam ${lateCutoff} WIB hari ini.`
+                    : lateFilter === 'unread'
+                      ? 'Semua notifikasi keterlambatan sudah dibaca.'
+                      : `Belum ada catatan siswa telat lewat jam ${lateCutoff} WIB.`}
+                </Text>
+              </View>
+            ) : (
+              <View style={{ gap: 8, marginTop: 8 }}>
+                {visibleLateNotifications.map((item) => (
+                  <Pressable
+                    key={item.id}
+                    onPress={() => handleMarkLateRead(item)}
+                    style={({ pressed }) => [
+                      styles.lateNotifRow,
+                      {
+                        backgroundColor: !item.read
+                          ? isDark
+                            ? 'rgba(127, 29, 29, 0.28)'
+                            : '#FEF2F2'
+                          : theme.background,
+                        borderColor: !item.read
+                          ? isDark
+                            ? 'rgba(248, 113, 113, 0.4)'
+                            : '#FECACA'
+                          : theme.border,
+                        opacity: pressed ? 0.85 : 1,
+                      },
+                    ]}
+                  >
+                    <View style={styles.lateDotWrap}>
+                      {!item.read ? (
+                        <View style={styles.lateUnreadDot} />
+                      ) : (
+                        <Ionicons name="time-outline" size={14} color={theme.textMuted} />
+                      )}
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Text style={[styles.lateUserName, { color: theme.text }]} numberOfLines={1}>
+                          {item.userName}
+                        </Text>
+                        <View style={styles.lateTimeBadge}>
+                          <Text style={styles.lateTimeBadgeText}>
+                            Masuk {item.jamRealtimeMasuk} • Telat {formatLateDuration(item.lateMinutes)}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={{ fontSize: 11, color: theme.textSecondary, marginTop: 2 }}>
+                        {formatDate(item.date)}
+                        {item.isToday ? ' (Hari Ini)' : ''}
+                        {item.kegiatan ? ` • ${item.kegiatan}` : ''}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={16} color={theme.textMuted} />
+                  </Pressable>
+                ))}
+              </View>
+            )}
+          </Card.Content>
+        </Card>
+
+        {/* Peringatan Keamanan Verifikasi Wajah (Anti-Titip Absen) */}
+        {securityAlerts.length > 0 && (
+          <Card
+            style={[
+              styles.geoCard,
+              {
+                backgroundColor: theme.card,
+                borderWidth: securityUnreadCount > 0 ? 1 : 0,
+                borderColor: isDark ? 'rgba(245, 158, 11, 0.5)' : '#FDE68A',
+              },
+            ]}
+          >
+            <Card.Content>
+              <View style={styles.geoHeaderRow}>
+                <View
+                  style={[
+                    styles.geoIconBadge,
+                    { backgroundColor: isDark ? 'rgba(245, 158, 11, 0.2)' : '#FEF3C7' },
+                  ]}
+                >
+                  <Ionicons name="warning" size={18} color="#D97706" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <Text style={[styles.geoTitle, { color: theme.text }]}>
+                      Peringatan Verifikasi Wajah
+                    </Text>
+                    {securityUnreadCount > 0 && (
+                      <View style={[styles.lateCountPill, { backgroundColor: '#D97706' }]}>
+                        <Text style={styles.lateCountPillText}>{securityUnreadCount} baru</Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text style={[styles.geoHint, { color: theme.textSecondary, marginBottom: 0 }]}>
+                    Catatan percobaan login wajah tidak cocok atau pendaftaran wajah ganda.
+                  </Text>
+                </View>
+                {securityUnreadCount > 0 && (
+                  <Pressable onPress={handleMarkSecurityAllRead} style={[styles.lateMarkAllBtn, { borderColor: theme.border }]}>
+                    <Ionicons name="checkmark-done" size={13} color={theme.primary} />
+                    <Text style={{ fontSize: 11, fontWeight: '700', color: theme.primary }}>Dibaca</Text>
+                  </Pressable>
+                )}
+              </View>
+              <View style={{ gap: 8 }}>
+                {securityAlerts.slice(0, 8).map((al) => (
+                  <View
+                    key={al.id}
+                    style={[
+                      styles.lateNotifRow,
+                      {
+                        backgroundColor: !al.read
+                          ? isDark
+                            ? 'rgba(120, 53, 15, 0.28)'
+                            : '#FFFBEB'
+                          : theme.background,
+                        borderColor: !al.read
+                          ? isDark
+                            ? 'rgba(251, 191, 36, 0.4)'
+                            : '#FDE68A'
+                          : theme.border,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name={al.type === 'duplicate_face_enroll' ? 'people-circle' : 'person-remove'}
+                      size={18}
+                      color="#D97706"
+                    />
+                    <View style={{ flex: 1, minWidth: 0 }}>
+                      <Text style={{ fontSize: 12, fontWeight: '700', color: theme.text }}>
+                        {al.type === 'duplicate_face_enroll'
+                          ? `Wajah Ganda — ${al.userName}`
+                          : al.type === 'attendance_face_mismatch'
+                            ? `Absen Wajah Tidak Cocok — ${al.userName}`
+                            : `Wajah Tidak Cocok — ${al.userName}`}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: theme.textSecondary, marginTop: 2 }}>
+                        {al.message}
+                      </Text>
+                      <Text style={{ fontSize: 10.5, color: theme.textMuted, marginTop: 2 }}>
+                        {formatDate(al.date)}
+                        {typeof al.similarity === 'number' ? ` • Kemiripan ${al.similarity}%` : ''}
+                      </Text>
+                    </View>
+                  </View>
+                ))}
+              </View>
+            </Card.Content>
+          </Card>
+        )}
+
         <Card style={[styles.geoCard, { backgroundColor: theme.card }]}>
           <Card.Content>
             <View style={styles.geoHeaderRow}>
@@ -709,15 +1363,182 @@ export default function AdminScreen() {
                 <Ionicons name="location" size={18} color={theme.primary} />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={[styles.geoTitle, { color: theme.text }]}>Lokasi Geofence Magang</Text>
+                <Text style={[styles.geoTitle, { color: theme.text }]}>
+                  Lokasi Geofence Magang ({geoZones.length} Titik)
+                </Text>
                 <Text style={[styles.geoHint, { color: theme.textSecondary, marginBottom: 0 }]}>
-                  Pilih lokasi kantor lewat GPS, cari alamat, atau tempel link Google Maps.
+                  Bisa atur banyak lokasi (mis. Kantor 50m &amp; Terminal 100m). Cukup geser peta untuk memindahkan titik.
                 </Text>
               </View>
             </View>
 
+            {/* Pemilih Multi-Lokasi Geofence + Tombol Tambah Titik */}
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: 10, marginBottom: 4 }}>
+              {geoZones.map((z, idx) => {
+                const isSelected = z.id === activeZone?.id;
+                const radTxt = z.radius.trim() || '100';
+                return (
+                  <Pressable
+                    key={z.id}
+                    onPress={() => {
+                      setActiveZoneId(z.id);
+                      setGeoLinkInput('');
+                    }}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 5,
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 999,
+                      borderWidth: 1.2,
+                      backgroundColor: isSelected ? theme.primary : theme.background,
+                      borderColor: isSelected ? theme.primary : theme.border,
+                    }}
+                  >
+                    <Ionicons
+                      name="location"
+                      size={12}
+                      color={isSelected ? '#FFFFFF' : '#10B981'}
+                    />
+                    <Text
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: '700',
+                        color: isSelected ? '#FFFFFF' : theme.text,
+                      }}
+                    >
+                      {z.name.trim() || `Lokasi ${idx + 1}`} ({radTxt}m)
+                    </Text>
+                  </Pressable>
+                );
+              })}
+              <Pressable
+                onPress={handleAddGeoZone}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 999,
+                  borderWidth: 1.2,
+                  borderStyle: 'dashed',
+                  borderColor: theme.primary,
+                  backgroundColor: theme.primarySoft,
+                }}
+              >
+                <Ionicons name="add-circle-outline" size={13} color={theme.primary} />
+                <Text style={{ fontSize: 11.5, fontWeight: '700', color: theme.primary }}>
+                  Tambah Lokasi
+                </Text>
+              </Pressable>
+            </View>
+
+            {/* Peta Interaktif Geser-Pin Langsung (Menampilkan Semua Lokasi Sekaligus) */}
+            <GeofenceMapPreview
+              lat={
+                Number.isFinite(parseFloat(activeZone?.lat || ''))
+                  ? parseFloat(activeZone!.lat)
+                  : parseFloat(DEFAULT_GEO_LAT)
+              }
+              lng={
+                Number.isFinite(parseFloat(activeZone?.lng || ''))
+                  ? parseFloat(activeZone!.lng)
+                  : parseFloat(DEFAULT_GEO_LNG)
+              }
+              radius={parseFloat(activeZone?.radius || '') || 100}
+              locationName={activeZone?.name?.trim() || 'Lokasi'}
+              activeZoneId={activeZone?.id}
+              zones={parsedAllZones}
+              borderColor={theme.border}
+              onDragStateChange={setMapDragging}
+              onSelectZone={(id) => {
+                setActiveZoneId(id);
+                const found = geoZones.find((z) => z.id === id);
+                if (found) setGeoMsg(`Berpindah mengedit lokasi "${found.name}".`);
+              }}
+              onPickLocation={(newLat, newLng) => {
+                updateActiveZone({
+                  lat: newLat.toFixed(6),
+                  lng: newLng.toFixed(6),
+                });
+                setGeoMsg(
+                  `Titik "${activeZone?.name || 'Lokasi'}" digeser ke (${newLat.toFixed(5)}, ${newLng.toFixed(5)}). Klik Simpan Semua Lokasi.`
+                );
+              }}
+            />
+
+            {/* Nama Lokasi & Radius (Berbeda-beda Tiap Titik!) */}
+            <View style={[styles.geoRow, { marginTop: 10, alignItems: 'flex-end' }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.geoLabel, { color: theme.textSecondary }]}>Nama Lokasi Aktif</Text>
+                <TextInput
+                  style={[styles.geoInput, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
+                  value={activeZone?.name || ''}
+                  onChangeText={(txt) => updateActiveZone({ name: txt })}
+                  placeholder="cth: Kantor Utama / Terminal Bandara"
+                  placeholderTextColor={theme.textMuted}
+                />
+              </View>
+              <View style={{ width: 88 }}>
+                <Text style={[styles.geoLabel, { color: theme.textSecondary }]}>Radius (m)</Text>
+                <TextInput
+                  style={[styles.geoInput, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
+                  value={activeZone?.radius || ''}
+                  onChangeText={(txt) => updateActiveZone({ radius: txt })}
+                  placeholder="100"
+                  placeholderTextColor={theme.textMuted}
+                  keyboardType={Platform.OS === 'web' ? 'default' : 'numeric'}
+                />
+              </View>
+              {geoZones.length > 1 && (
+                <Pressable
+                  onPress={handleRemoveActiveZone}
+                  accessibilityLabel="Hapus lokasi ini"
+                  style={{
+                    height: 38,
+                    width: 38,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: '#FCA5A5',
+                    backgroundColor: isDark ? 'rgba(239,68,68,0.16)' : '#FEF2F2',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Ionicons name="trash-outline" size={16} color="#DC2626" />
+                </Pressable>
+              )}
+            </View>
+
+            {/* Preset Radius Cepat */}
+            <View style={styles.radiusPresetRow}>
+              <Text style={{ fontSize: 11, color: theme.textSecondary, marginRight: 4 }}>Radius cepat:</Text>
+              {RADIUS_PRESETS.map((r) => {
+                const active = (activeZone?.radius || '').trim() === r;
+                return (
+                  <Pressable
+                    key={r}
+                    onPress={() => updateActiveZone({ radius: r })}
+                    style={[
+                      styles.radiusChip,
+                      {
+                        backgroundColor: active ? theme.primary : theme.background,
+                        borderColor: active ? theme.primary : theme.border,
+                      },
+                    ]}
+                  >
+                    <Text style={{ fontSize: 10.5, fontWeight: '700', color: active ? '#fff' : theme.textSecondary }}>
+                      {r}m
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
             {/* 1-Klik GPS & Cek Google Maps */}
-            <View style={styles.geoQuickBtnRow}>
+            <View style={[styles.geoQuickBtnRow, { marginTop: 10 }]}>
               <Button
                 mode="contained-tonal"
                 compact
@@ -727,9 +1548,9 @@ export default function AdminScreen() {
                 disabled={locatingGeo}
                 style={{ flex: 1, borderRadius: 10 }}
               >
-                Pakai Lokasi Saya
+                Pakai GPS Saya
               </Button>
-              {isFinite(parseFloat(geoLat)) && isFinite(parseFloat(geoLng)) && (
+              {isFinite(parseFloat(activeZone?.lat || '')) && isFinite(parseFloat(activeZone?.lng || '')) && (
                 <Button
                   mode="outlined"
                   compact
@@ -772,10 +1593,12 @@ export default function AdminScreen() {
                   <Pressable
                     key={`${p.lat}_${p.lon}_${idx}`}
                     onPress={() => {
-                      setGeoLat(parseFloat(p.lat).toFixed(6));
-                      setGeoLng(parseFloat(p.lon).toFixed(6));
+                      updateActiveZone({
+                        lat: parseFloat(p.lat).toFixed(6),
+                        lng: parseFloat(p.lon).toFixed(6),
+                      });
                       setPlaceResults([]);
-                      setGeoMsg(`Lokasi dipilih: ${p.label.split(',').slice(0, 2).join(', ')}. Klik Simpan Lokasi.`);
+                      setGeoMsg(`Lokasi "${activeZone?.name || 'Lokasi'}" dipindah ke ${p.label.split(',').slice(0, 2).join(', ')}.`);
                     }}
                     style={[
                       styles.placeResultRow,
@@ -791,25 +1614,25 @@ export default function AdminScreen() {
               </View>
             )}
 
-            {/* Smart Paste Link Google Maps / Koordinat */}
-            <Text style={[styles.geoLabel, { color: theme.textSecondary }]}>Tempel Link Google Maps / Koordinat</Text>
+            {/* Smart Paste Link Google Maps / Koordinat (Opsional untuk kemudahan) */}
+            <Text style={[styles.geoLabel, { color: theme.textSecondary }]}>Tempel Link Google Maps / Koordinat (Opsional)</Text>
             <TextInput
               style={[styles.geoInput, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
               value={geoLinkInput}
               onChangeText={handleSmartPaste}
-              placeholder="Tempel link Google Maps atau ketik -0.0263, 109.3425"
+              placeholder="Tempel link Google Maps atau ketik -0.1462, 109.4038"
               placeholderTextColor={theme.textMuted}
             />
 
-            {/* Koordinat & Radius */}
+            {/* Koordinat Presisi (Tetap tersedia & ikut bergeser otomatis saat peta digeser) */}
             <View style={[styles.geoRow, { marginTop: 6 }]}>
               <View style={{ flex: 1 }}>
                 <Text style={[styles.geoLabel, { color: theme.textSecondary }]}>Latitude</Text>
                 <TextInput
                   style={[styles.geoInput, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
-                  value={geoLat}
-                  onChangeText={setGeoLat}
-                  placeholder="-0.0263"
+                  value={activeZone?.lat || ''}
+                  onChangeText={(txt) => updateActiveZone({ lat: txt })}
+                  placeholder="-0.146200"
                   placeholderTextColor={theme.textMuted}
                   keyboardType={Platform.OS === 'web' ? 'default' : 'decimal-pad'}
                 />
@@ -818,65 +1641,14 @@ export default function AdminScreen() {
                 <Text style={[styles.geoLabel, { color: theme.textSecondary }]}>Longitude</Text>
                 <TextInput
                   style={[styles.geoInput, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
-                  value={geoLng}
-                  onChangeText={setGeoLng}
-                  placeholder="109.3425"
+                  value={activeZone?.lng || ''}
+                  onChangeText={(txt) => updateActiveZone({ lng: txt })}
+                  placeholder="109.403800"
                   placeholderTextColor={theme.textMuted}
                   keyboardType={Platform.OS === 'web' ? 'default' : 'decimal-pad'}
                 />
               </View>
-              <View style={{ width: 84 }}>
-                <Text style={[styles.geoLabel, { color: theme.textSecondary }]}>Radius (m)</Text>
-                <TextInput
-                  style={[styles.geoInput, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
-                  value={geoRadius}
-                  onChangeText={setGeoRadius}
-                  placeholder="150"
-                  placeholderTextColor={theme.textMuted}
-                  keyboardType={Platform.OS === 'web' ? 'default' : 'numeric'}
-                />
-              </View>
             </View>
-
-            {/* Preset Radius Cepat */}
-            <View style={styles.radiusPresetRow}>
-              <Text style={{ fontSize: 11, color: theme.textSecondary, marginRight: 4 }}>Radius cepat:</Text>
-              {RADIUS_PRESETS.map((r) => {
-                const active = geoRadius.trim() === r;
-                return (
-                  <Pressable
-                    key={r}
-                    onPress={() => setGeoRadius(r)}
-                    style={[
-                      styles.radiusChip,
-                      {
-                        backgroundColor: active ? theme.primary : theme.background,
-                        borderColor: active ? theme.primary : theme.border,
-                      },
-                    ]}
-                  >
-                    <Text style={{ fontSize: 10.5, fontWeight: '700', color: active ? '#fff' : theme.textSecondary }}>
-                      {r}m
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {/* Peta Interaktif dengan Lingkaran Radius Biru Transparan (Web & Mobile) */}
-            {isFinite(parseFloat(geoLat)) && isFinite(parseFloat(geoLng)) && (
-              <GeofenceMapPreview
-                lat={parseFloat(geoLat)}
-                lng={parseFloat(geoLng)}
-                radius={parseFloat(geoRadius) || 150}
-                borderColor={theme.border}
-                onPickLocation={(newLat, newLng) => {
-                  setGeoLat(newLat.toFixed(6));
-                  setGeoLng(newLng.toFixed(6));
-                  setGeoMsg(`Titik lokasi digeser ke (${newLat.toFixed(5)}, ${newLng.toFixed(5)}). Klik Simpan Lokasi.`);
-                }}
-              />
-            )}
 
             <Button
               mode="contained"
@@ -885,9 +1657,9 @@ export default function AdminScreen() {
               onPress={saveGeofence}
               loading={savingGeo}
               disabled={savingGeo}
-              style={{ marginTop: 10, borderRadius: 10, backgroundColor: theme.primary }}
+              style={{ marginTop: 12, borderRadius: 10, backgroundColor: theme.primary }}
             >
-              Simpan Lokasi Geofence
+              {geoZones.length > 1 ? `Simpan Semua Lokasi (${geoZones.length} Titik)` : 'Simpan Lokasi Geofence'}
             </Button>
             {!!geoMsg && <Text style={[styles.geoMsg, { color: theme.primary }]}>{geoMsg}</Text>}
           </Card.Content>
@@ -1282,4 +2054,50 @@ const styles = StyleSheet.create({
   statusWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   statusOpt: { borderWidth: 1, borderRadius: 9, paddingHorizontal: 12, paddingVertical: 6 },
   timeRow: { flexDirection: 'row', gap: 8 },
+  lateCountPill: { backgroundColor: '#DC2626', borderRadius: 999, paddingHorizontal: 7, paddingVertical: 2 },
+  lateCountPillText: { color: '#fff', fontSize: 10, fontWeight: '800' },
+  lateFilterRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4, alignItems: 'center' },
+  lateFilterChip: { borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
+  lateMarkAllBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    marginLeft: 'auto',
+  },
+  lateEmptyBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 10,
+    marginTop: 8,
+  },
+  lateNotifRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+  },
+  lateDotWrap: { width: 16, alignItems: 'center', justifyContent: 'center' },
+  lateUnreadDot: { width: 9, height: 9, borderRadius: 5, backgroundColor: '#DC2626' },
+  lateUserName: { fontSize: 13, fontWeight: '700' },
+  lateTimeBadge: { backgroundColor: '#DC262620', borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
+  lateTimeBadgeText: { color: '#DC2626', fontSize: 10.5, fontWeight: '700' },
+  resetFaceHeaderBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
 });

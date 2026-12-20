@@ -1,5 +1,5 @@
-import React, { useEffect, useState, useCallback } from 'react';
-import { View, StyleSheet, TextInput, KeyboardAvoidingView, Platform, ScrollView, Switch, Linking } from 'react-native';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { View, StyleSheet, TextInput, KeyboardAvoidingView, Platform, ScrollView, Switch, Linking, Modal } from 'react-native';
 import { Text, Card, Avatar, Button, HelperText, ActivityIndicator } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
@@ -9,8 +9,9 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as Sharing from 'expo-sharing';
 import * as Updates from 'expo-updates';
 import { File as FsFile, Paths } from 'expo-file-system';
-import { DEFAULT_SYNC_URL, getServerUrl, setServerUrl, testServer } from '../lib/sync';
-import { getStoredUser, clearSession, changePassword, GoogleUser } from '../lib/auth';
+import { DEFAULT_SYNC_URL, getServerUrl, setServerUrl, testServer, pushAppData, pushSync } from '../lib/sync';
+import { getStoredUser, clearSession, changePassword, getFaceIdStatus, GoogleUser } from '../lib/auth';
+import FaceVerificationScreen from './FaceVerificationScreen';
 import { syncBackgroundGeofenceRegistration, BgGeofenceState } from '../lib/geofence';
 import { useThemeMode } from '../context/ThemeContext';
 import { useResponsive } from '../lib/responsive';
@@ -28,13 +29,25 @@ import {
   persistUnifiedProfileLocally,
 } from '../lib/profile';
 
+function isValidCalendarISO(iso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  const [y, m, d] = iso.split('-').map((x) => parseInt(x, 10));
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
 export default function ProfilScreen() {
   const { isDark, toggleTheme, theme } = useThemeMode();
   const { horizontalPadding, isWide } = useResponsive();
   const [form, setForm] = useState<UnifiedProfile>({ ...DEFAULT_UNIFIED_PROFILE });
   const [savedProfile, setSavedProfile] = useState<UnifiedProfile>({ ...DEFAULT_UNIFIED_PROFILE });
+  const formDirtyRef = useRef(false);
   const [attemptedSave, setAttemptedSave] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
+  const [backingUp, setBackingUp] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [serverUrl, setServerUrlState] = useState('');
   const [serverStatus, setServerStatus] = useState<'idle' | 'checking' | 'ok' | 'err'>('idle');
   const [googleUser, setGoogleUser] = useState<GoogleUser | null>(null);
@@ -43,6 +56,17 @@ export default function ProfilScreen() {
   const [changingPwd, setChangingPwd] = useState(false);
   const [bgGeoState, setBgGeoState] = useState<BgGeofenceState>('unsupported');
   const [bgGeoBusy, setBgGeoBusy] = useState(false);
+  const [faceStatus, setFaceStatus] = useState<{
+    enrolled: boolean;
+    sampleCount: number;
+    facePhotoUrl: string | null;
+  }>({
+    enrolled: false,
+    sampleCount: 0,
+    facePhotoUrl: null,
+  });
+  const [facePhotoLoadError, setFacePhotoLoadError] = useState(false);
+  const [faceModalMode, setFaceModalMode] = useState<'add_appearance' | 'session_enroll' | null>(null);
 
   const loadProfileData = useCallback(async () => {
     const [u, local] = await Promise.all([getStoredUser(), loadLocalUnifiedProfile()]);
@@ -53,16 +77,20 @@ export default function ProfilScreen() {
       ...local,
       nama: local.nama || u?.name || '',
     };
-    setForm(initial);
+    if (!formDirtyRef.current) {
+      setForm(initial);
+    }
     setSavedProfile(local);
 
     const synced = await syncUnifiedProfileFromRemote(local);
     if (JSON.stringify(synced) !== JSON.stringify(local)) {
       setSavedProfile(synced);
-      setForm({
-        ...synced,
-        nama: synced.nama || u?.name || '',
-      });
+      if (!formDirtyRef.current) {
+        setForm({
+          ...synced,
+          nama: synced.nama || u?.name || '',
+        });
+      }
     }
   }, []);
 
@@ -74,6 +102,18 @@ export default function ProfilScreen() {
           .then((r) => setBgGeoState(r.state))
           .catch(() => {});
       }
+      getFaceIdStatus()
+        .then((s) => {
+          if (s.ok) {
+            setFacePhotoLoadError(false);
+            setFaceStatus({
+              enrolled: s.enrolled,
+              sampleCount: s.sampleCount,
+              facePhotoUrl: s.facePhotoUrl,
+            });
+          }
+        })
+        .catch(() => {});
     }, [loadProfileData])
   );
 
@@ -83,9 +123,13 @@ export default function ProfilScreen() {
       const res = await syncBackgroundGeofenceRegistration(true);
       setBgGeoState(res.state);
       if (res.state === 'active') {
+        const zoneTxt =
+          res.zoneCount && res.zoneCount > 1
+            ? `${res.zoneCount} titik lokasi aktif`
+            : `radius ${res.radius ?? 50}m`;
         showAlert(
           'Geofence Latar Belakang Aktif',
-          `Absensi otomatis (radius ${res.radius ?? 50}m) sekarang aktif meski aplikasi ditutup. Pilih "Izinkan sepanjang waktu" di pengaturan lokasi HP jika diminta.`
+          `Absensi otomatis (${zoneTxt}) sekarang aktif meski aplikasi ditutup. Pilih "Izinkan sepanjang waktu" di pengaturan lokasi HP jika diminta.`
         );
       } else if (res.state === 'permission_needed') {
         showAlert(
@@ -114,6 +158,7 @@ export default function ProfilScreen() {
   }, []);
 
   const updateField = (key: keyof UnifiedProfile, value: string) => {
+    formDirtyRef.current = true;
     setForm((prev) => ({ ...prev, [key]: value }));
   };
 
@@ -128,14 +173,15 @@ export default function ProfilScreen() {
       return;
     }
     const tanggalMasuk = form.tanggalMasuk.trim();
-    if (tanggalMasuk && !/^\d{4}-\d{2}-\d{2}$/.test(tanggalMasuk)) {
-      showAlert('Format Salah', 'Tanggal masuk PKL harus berformat YYYY-MM-DD, contoh: 2026-07-24');
+    if (tanggalMasuk && !isValidCalendarISO(tanggalMasuk)) {
+      showAlert('Tanggal Tidak Valid', 'Tanggal masuk PKL harus tanggal kalender valid format YYYY-MM-DD, contoh: 2026-07-24');
       return;
     }
 
     setSavingProfile(true);
     try {
       const saved = await saveUnifiedProfile(form);
+      formDirtyRef.current = false;
       setForm(saved);
       setSavedProfile(saved);
       setAttemptedSave(false);
@@ -186,6 +232,8 @@ export default function ProfilScreen() {
   };
 
   const handleExportBackup = async () => {
+    if (backingUp) return;
+    setBackingUp(true);
     try {
       const [custom, removed, history, profile, drafts, absensiEntries, absensiProfile, quickTemplates, absensiCustomStatuses] = await Promise.all([
         AsyncStorage.getItem('kegiatan_harian_custom'),
@@ -278,10 +326,14 @@ export default function ProfilScreen() {
     } catch (err) {
       console.error('Export error:', err);
       showAlert('Gagal Cadangkan', 'Terjadi kesalahan saat membuat file cadangan.');
+    } finally {
+      setBackingUp(false);
     }
   };
 
   const handleImportBackup = async () => {
+    if (restoring) return;
+    setRestoring(true);
     try {
       const result = await DocumentPicker.getDocumentAsync({
         type: '*/*',
@@ -328,16 +380,18 @@ export default function ProfilScreen() {
         const item = rawItems[i];
         let imageUri = item.image;
 
-        if (Platform.OS !== 'web' && imageUri && imageUri.startsWith('data:image')) {
+        if (Platform.OS !== 'web' && typeof imageUri === 'string' && imageUri.startsWith('data:image')) {
           try {
-            const base64Data = imageUri.split(',')[1];
-            const isPng = imageUri.includes('image/png');
-            const filename = `restored_img_${item.id}_${i}.${isPng ? 'png' : 'jpg'}`;
-            
-            const file = new FsFile(Paths.document, filename);
-            file.write(base64Data, { encoding: 'base64' });
-            
-            imageUri = file.uri;
+            const commaIdx = imageUri.indexOf(',');
+            const base64Data = commaIdx >= 0 ? imageUri.slice(commaIdx + 1) : '';
+            if (base64Data) {
+              const header = imageUri.slice(0, commaIdx).toLowerCase();
+              const isPng = header.includes('image/png');
+              const filename = `restored_img_${item.id}_${i}.${isPng ? 'png' : 'jpg'}`;
+              const file = new FsFile(Paths.document, filename);
+              file.write(base64Data, { encoding: 'base64' });
+              imageUri = file.uri;
+            }
           } catch (e) {
             console.warn('Gagal memproses gambar:', e);
           }
@@ -359,43 +413,64 @@ export default function ProfilScreen() {
       if (data.laporan_history) {
         await AsyncStorage.setItem('laporan_history', JSON.stringify(data.laporan_history));
       }
+      const appSyncPayload: Record<string, any> = {};
       if (data.profil_user || data.absensi_excel_profile) {
         const restored = mergeProfiles(
           normalizeProfile(data.absensi_excel_profile),
           normalizeProfile(data.profil_user)
         );
         await persistUnifiedProfileLocally(restored);
+        formDirtyRef.current = false;
         setForm(restored);
         setSavedProfile(restored);
+        appSyncPayload.profilUser = { name: restored.nama, ...restored };
+        appSyncPayload.absensiProfile = restored;
       }
-      if (data.kegiatan_harian_draft_photos) {
+      if (Array.isArray(data.kegiatan_harian_draft_photos)) {
         const processedDrafts: any[] = [];
-        const rawDrafts = data.kegiatan_harian_draft_photos || [];
+        const rawDrafts = data.kegiatan_harian_draft_photos;
         for (let j = 0; j < rawDrafts.length; j++) {
           const draft = rawDrafts[j];
           let draftUri = draft.uri;
-          if (Platform.OS !== 'web' && draftUri && draftUri.startsWith('data:image')) {
+          if (Platform.OS !== 'web' && typeof draftUri === 'string' && draftUri.startsWith('data:image')) {
             try {
-              const base64Data = draftUri.split(',')[1];
-              const isPng = draftUri.includes('image/png');
-              const filename = `restored_draft_${draft.id}_${j}.${isPng ? 'png' : 'jpg'}`;
-              const file = new FsFile(Paths.document, filename);
-              file.write(base64Data, { encoding: 'base64' });
-              draftUri = file.uri;
+              const commaIdx = draftUri.indexOf(',');
+              const base64Data = commaIdx >= 0 ? draftUri.slice(commaIdx + 1) : '';
+              if (base64Data) {
+                const header = draftUri.slice(0, commaIdx).toLowerCase();
+                const isPng = header.includes('image/png');
+                const filename = `restored_draft_${draft.id}_${j}.${isPng ? 'png' : 'jpg'}`;
+                const file = new FsFile(Paths.document, filename);
+                file.write(base64Data, { encoding: 'base64' });
+                draftUri = file.uri;
+              }
             } catch {}
           }
           processedDrafts.push({ ...draft, uri: draftUri });
         }
         await AsyncStorage.setItem('kegiatan_harian_draft_photos', JSON.stringify(processedDrafts));
       }
-      if (data.absensi_excel_entries) {
+      if (Array.isArray(data.absensi_excel_entries)) {
         await AsyncStorage.setItem('absensi_excel_entries', JSON.stringify(data.absensi_excel_entries));
+        appSyncPayload.absensiEntries = data.absensi_excel_entries;
       }
-      if (data.kegiatan_quick_templates_custom) {
+      if (Array.isArray(data.kegiatan_quick_templates_custom)) {
         await AsyncStorage.setItem('kegiatan_quick_templates_custom', JSON.stringify(data.kegiatan_quick_templates_custom));
+        appSyncPayload.quickTemplates = data.kegiatan_quick_templates_custom;
       }
-      if (data.absensi_custom_statuses) {
+      if (Array.isArray(data.absensi_custom_statuses)) {
         await AsyncStorage.setItem('absensi_custom_statuses', JSON.stringify(data.absensi_custom_statuses));
+        appSyncPayload.absensiCustomStatuses = data.absensi_custom_statuses;
+      }
+
+      // Sinkronkan data yang dipulihkan ke server agar perangkat lain langsung terbarui
+      if (Object.keys(appSyncPayload).length > 0) {
+        pushAppData(appSyncPayload).catch(() => {});
+      }
+      if (processedItems.length > 0 || Array.isArray(data.kegiatan_harian_removed)) {
+        const upserts = processedItems.map((it) => ({ ...it, id: String(it.id) }));
+        const removed = Array.isArray(data.kegiatan_harian_removed) ? data.kegiatan_harian_removed : [];
+        pushSync(upserts, removed).catch(() => {});
       }
 
       showAlert(
@@ -406,14 +481,18 @@ export default function ProfilScreen() {
     } catch (err: any) {
       console.error('Import error:', err);
       showAlert('Gagal Pulihkan', `Kesalahan membaca file cadangan: ${err.message || err}`);
+    } finally {
+      setRestoring(false);
     }
   };
 
   const handleCheckAppUpdate = async () => {
+    if (checkingUpdate) return;
     if (Platform.OS === 'web') {
       showAlert('Sudah Terkini', 'Pada versi Web/Desktop, pembaruan diterapkan secara otomatis saat halaman dimuat.');
       return;
     }
+    setCheckingUpdate(true);
     try {
       const update = await Updates.checkForUpdateAsync();
       if (update.isAvailable) {
@@ -432,6 +511,8 @@ export default function ProfilScreen() {
       }
     } catch (err: any) {
       showAlert('Gagal Cek Update', `Detail kesalahan: ${err.message || err}`);
+    } finally {
+      setCheckingUpdate(false);
     }
   };
 
@@ -465,15 +546,47 @@ export default function ProfilScreen() {
           <View style={styles.pageContainer}>
           <Card style={[styles.profileCard, { backgroundColor: theme.card }]}>
             <Card.Content style={styles.profileContent}>
-              {googleUser?.picture ? (
-                <Avatar.Image
-                  size={80}
-                  source={{ uri: googleUser.picture }}
-                  style={[styles.avatar, { backgroundColor: theme.primarySoft }]}
-                />
-              ) : (
-                <Avatar.Icon size={80} icon="account" style={[styles.avatar, { backgroundColor: theme.primarySoft }]} color={theme.primary} />
-              )}
+              {(() => {
+                // Gunakan foto pendaftaran wajah pertama sebagai foto profil (bukan foto Google lagi)
+                const registeredPhoto = faceStatus.facePhotoUrl || googleUser?.facePhotoUrl || null;
+                if (registeredPhoto && !facePhotoLoadError) {
+                  return (
+                    <View style={{ position: 'relative' }}>
+                      <Avatar.Image
+                        size={84}
+                        source={{ uri: registeredPhoto }}
+                        onError={() => setFacePhotoLoadError(true)}
+                        style={[styles.avatar, { backgroundColor: theme.primarySoft }]}
+                      />
+                      <View
+                        style={{
+                          position: 'absolute',
+                          right: 0,
+                          bottom: 10,
+                          width: 24,
+                          height: 24,
+                          borderRadius: 12,
+                          backgroundColor: '#10B981',
+                          borderWidth: 2,
+                          borderColor: theme.card,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Ionicons name="checkmark" size={13} color="#FFFFFF" />
+                      </View>
+                    </View>
+                  );
+                }
+                return (
+                  <Avatar.Icon
+                    size={80}
+                    icon="account"
+                    style={[styles.avatar, { backgroundColor: theme.primarySoft }]}
+                    color={theme.primary}
+                  />
+                );
+              })()}
               <Text style={[styles.name, { color: theme.text }]}>
                 {hasName ? (savedProfile.nama || form.nama) : 'Belum ada nama'}
               </Text>
@@ -754,6 +867,48 @@ export default function ProfilScreen() {
             </Card>
           )}
 
+          {googleUser && googleUser.role !== 'admin' && (
+            <Card style={[styles.formCard, { backgroundColor: theme.card }]}>
+              <Card.Content>
+                <View style={styles.cardHeaderRow}>
+                  <Ionicons
+                    name={faceStatus.enrolled ? 'scan-circle' : 'scan-outline'}
+                    size={19}
+                    color={faceStatus.enrolled ? theme.success : theme.primary}
+                  />
+                  <Text style={[styles.labelNoMargin, { color: theme.text, flex: 1 }]}>
+                    Face ID &amp; Tampilan Alternatif
+                  </Text>
+                </View>
+                <Text style={[styles.hint, { color: theme.textSecondary }]}>
+                  {faceStatus.enrolled
+                    ? `Face ID aktif (${faceStatus.sampleCount} variasi wajah tersimpan). Sering memakai kacamata, hijab, atau topi? Tambahkan tampilan alternatif agar verifikasi absensi di kantor/terminal tetap cepat.`
+                    : 'Wajah Anda belum terdaftar. Daftarkan 1 kali sekarang agar foto pendaftaran tampil di profil dan siap untuk verifikasi absensi di kantor/terminal.'}
+                </Text>
+                {faceStatus.enrolled ? (
+                  <Button
+                    mode="outlined"
+                    icon="face-recognition"
+                    onPress={() => setFaceModalMode('add_appearance')}
+                    style={[styles.saveButton, { borderColor: theme.primary }]}
+                    textColor={theme.primary}
+                  >
+                    Tambah Tampilan Alternatif (Kacamata / Atribut)
+                  </Button>
+                ) : (
+                  <Button
+                    mode="contained"
+                    icon="face-recognition"
+                    onPress={() => setFaceModalMode('session_enroll')}
+                    style={[styles.saveButton, { backgroundColor: theme.primary }]}
+                  >
+                    Daftarkan Wajah &amp; Foto Profil (1x)
+                  </Button>
+                )}
+              </Card.Content>
+            </Card>
+          )}
+
           <Card style={[styles.formCard, { backgroundColor: theme.card }]}>
             <Card.Content>
               <View style={styles.cardHeaderRow}>
@@ -827,6 +982,8 @@ export default function ProfilScreen() {
                   mode="contained"
                   icon="download"
                   onPress={handleExportBackup}
+                  loading={backingUp}
+                  disabled={backingUp || restoring}
                   style={styles.backupBtn}
                   buttonColor={theme.primary}
                 >
@@ -837,6 +994,8 @@ export default function ProfilScreen() {
                   mode="outlined"
                   icon="folder-open"
                   onPress={handleImportBackup}
+                  loading={restoring}
+                  disabled={backingUp || restoring}
                   style={[styles.restoreBtn, { borderColor: theme.primary }]}
                   textColor={theme.primary}
                 >
@@ -860,6 +1019,8 @@ export default function ProfilScreen() {
                 mode="contained"
                 icon="cloud-download"
                 onPress={handleCheckAppUpdate}
+                loading={checkingUpdate}
+                disabled={checkingUpdate}
                 style={styles.saveButton}
                 buttonColor="#43A047"
               >
@@ -919,6 +1080,41 @@ export default function ProfilScreen() {
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      {faceModalMode && googleUser && (
+        <Modal
+          visible={Boolean(faceModalMode)}
+          animationType="slide"
+          onRequestClose={() => setFaceModalMode(null)}
+        >
+          <FaceVerificationScreen
+            pending={{ mode: faceModalMode, pendingToken: '', user: googleUser }}
+            onSuccess={() => {
+              const completedMode = faceModalMode;
+              setFaceModalMode(null);
+              getFaceIdStatus()
+                .then((s) => {
+                  if (s.ok) {
+                    setFacePhotoLoadError(false);
+                    setFaceStatus({
+                      enrolled: s.enrolled,
+                      sampleCount: s.sampleCount,
+                      facePhotoUrl: s.facePhotoUrl,
+                    });
+                  }
+                })
+                .catch(() => {});
+              showAlert(
+                completedMode === 'session_enroll' ? 'Face ID & Foto Profil Tersimpan' : 'Tampilan Alternatif Tersimpan',
+                completedMode === 'session_enroll'
+                  ? 'Wajah Anda berhasil didaftarkan dan kini tampil sebagai foto profil Anda.'
+                  : 'Variasi wajah Anda (mis. dengan kacamata/hijab/topi) berhasil ditambahkan ke Face ID.'
+              );
+            }}
+            onCancel={() => setFaceModalMode(null)}
+          />
+        </Modal>
+      )}
     </SafeAreaView>
   );
 }

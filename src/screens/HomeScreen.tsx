@@ -9,6 +9,8 @@ import {
   Easing,
   Platform,
   ViewStyle,
+  AppState,
+  Modal,
 } from 'react-native';
 import { Text } from 'react-native-paper';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -19,10 +21,18 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
 import { useThemeMode } from '../context/ThemeContext';
 import { COLORS } from '../theme';
-import { fetchRemote, fetchStatus, getDeviceId, fetchAppData, SyncItem } from '../lib/sync';
-import { isOwnerUser, getStoredUser } from '../lib/auth';
+import { fetchRemote, fetchStatus, fetchAppData, SyncItem } from '../lib/sync';
+import { isOwnerUser, getStoredUser, GoogleUser } from '../lib/auth';
+import FaceVerificationScreen from './FaceVerificationScreen';
 import { useResponsive } from '../lib/responsive';
-import { checkAndRecordGeofencePresence, syncBackgroundGeofenceRegistration } from '../lib/geofence';
+import { checkAndRecordGeofencePresence, isWeekendISO, syncBackgroundGeofenceRegistration, todayISO } from '../lib/geofence';
+import {
+  AdminLateNotificationsResponse,
+  fetchAdminLateNotifications,
+  fetchAdminSecurityAlerts,
+  formatLateDuration,
+  notifyAdminOfNewLateArrivals,
+} from '../lib/adminNotifications';
 import { GradientIcon, IconFamily } from '../components/GradientIcon';
 import { AttendanceBanner, AttendanceInfo } from '../components/AttendanceBanner';
 
@@ -34,8 +44,18 @@ const SEED_TOTAL = 39;
 const SEED_PER_MONTH: Record<string, number> = { '7': 9, '8': 6, '9': 6, '10': 6, '11': 6, '12': 6 };
 
 const MONTH_KEY: Record<string, string> = {
-  jan: '1', feb: '2', mar: '3', apr: '4', mei: '5', jun: '6',
-  jul: '7', ags: '8', sep: '9', okt: '10', nov: '11', des: '12',
+  januari: '1', jan: '1',
+  februari: '2', feb: '2',
+  maret: '3', mar: '3',
+  april: '4', apr: '4',
+  mei: '5',
+  juni: '6', jun: '6',
+  juli: '7', jul: '7',
+  agustus: '8', agu: '8', ags: '8',
+  september: '9', sep: '9',
+  oktober: '10', okt: '10',
+  november: '11', nov: '11',
+  desember: '12', des: '12',
 };
 
 const MONTH_WORDS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Ags', 'Sep', 'Okt', 'Nov', 'Des'];
@@ -191,6 +211,10 @@ export default function HomeScreen() {
   const [profilName, setProfilName] = useState('');
   const [isOwner, setIsOwner] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [currentUser, setCurrentUser] = useState<GoogleUser | null>(null);
+  const [showAttendanceFaceModal, setShowAttendanceFaceModal] = useState(false);
+  const [lateAlerts, setLateAlerts] = useState<AdminLateNotificationsResponse | null>(null);
+  const [securityUnreadCount, setSecurityUnreadCount] = useState(0);
   const [absensiInfo, setAbsensiInfo] = useState<AttendanceInfo>({
     jamRealtime: null,
     kegiatan: null,
@@ -221,8 +245,35 @@ export default function HomeScreen() {
 
   useEffect(() => {
     isOwnerUser().then(setIsOwner);
-    getStoredUser().then((u) => setIsAdmin(u?.role === 'admin'));
+    getStoredUser().then((u) => {
+      setCurrentUser(u);
+      setIsAdmin(u?.role === 'admin');
+    });
   }, []);
+
+  const refreshAdminLateAlerts = useCallback(async () => {
+    const [res, sec] = await Promise.all([
+      fetchAdminLateNotifications(),
+      fetchAdminSecurityAlerts(),
+    ]);
+    if (res) {
+      setLateAlerts(res);
+      notifyAdminOfNewLateArrivals(res.notifications).catch(() => {});
+    }
+    if (sec) {
+      setSecurityUnreadCount(sec.unreadCount);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      setLateAlerts(null);
+      return;
+    }
+    refreshAdminLateAlerts();
+    const timer = setInterval(refreshAdminLateAlerts, 30000);
+    return () => clearInterval(timer);
+  }, [isAdmin, refreshAdminLateAlerts]);
 
   const shownMenuItems = isAdmin ? [...BASE_MENU_ITEMS, ADMIN_MENU_ITEM] : BASE_MENU_ITEMS;
 
@@ -261,12 +312,14 @@ export default function HomeScreen() {
       ]);
       if (rawProfile) {
         const p = JSON.parse(rawProfile);
-        setProfilName(p.name ?? '');
+        setProfilName(p?.nama || p?.name || '');
       } else {
         setProfilName('');
       }
-      setCustom(rawCustom ? JSON.parse(rawCustom) : []);
-      setRemoved(rawRemoved ? JSON.parse(rawRemoved) : []);
+      const parsedCustom = rawCustom ? JSON.parse(rawCustom) : [];
+      const parsedRemoved = rawRemoved ? JSON.parse(rawRemoved) : [];
+      setCustom(Array.isArray(parsedCustom) ? parsedCustom : []);
+      setRemoved(Array.isArray(parsedRemoved) ? parsedRemoved : []);
     } catch {}
   }, []);
 
@@ -274,18 +327,11 @@ export default function HomeScreen() {
     loadLocalData();
   }, [loadLocalData]);
 
-  // Info absensi hari ini: jam realtime tercatat + kegiatan (dipakai kartu beranda)
+  // Info absensi hari ini: jam realtime tercatat + kegiatan + status verifikasi wajah (sinkron lintas perangkat)
   const loadAbsensiInfo = useCallback(async () => {
     try {
-      const raw = await AsyncStorage.getItem('absensi_excel_entries');
-      let list: any[] = raw ? JSON.parse(raw) : [];
-      if (!list.length) {
-        const remoteApp = await fetchAppData();
-        if (remoteApp && Array.isArray(remoteApp.absensiEntries)) list = remoteApp.absensiEntries;
-      }
-      const d = new Date();
-      const iso = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-      const isWeekend = d.getDay() === 0 || d.getDay() === 6;
+      const iso = todayISO();
+      const isWeekend = isWeekendISO(iso);
       if (isWeekend) {
         setAbsensiInfo({
           jamRealtime: null,
@@ -295,46 +341,139 @@ export default function HomeScreen() {
         });
         return;
       }
-      const today = list.find((e) => e.date === iso);
-      if (today) {
-        setAbsensiInfo({
-          jamRealtime: today.jamRealtimeMasuk || null,
-          kegiatan: today.kegiatan || null,
-          filled: true,
-          isWeekend: false,
-        });
-      } else {
-        setAbsensiInfo({ jamRealtime: null, kegiatan: null, filled: false, isWeekend: false });
+
+      const applyList = (list: any[]) => {
+        const today = list.find((e) => e && e.date === iso);
+        if (today) {
+          setAbsensiInfo({
+            jamRealtime: today.jamRealtimeMasuk || null,
+            kegiatan: today.kegiatan || null,
+            filled: true,
+            isWeekend: false,
+            geoHint: null,
+            faceVerified: Boolean(today.faceVerified),
+            faceVerifiedTime: today.faceVerifiedTime || null,
+            status: today.status || 'masuk',
+          });
+        } else {
+          setAbsensiInfo((prev) => ({
+            jamRealtime: null,
+            kegiatan: null,
+            filled: false,
+            isWeekend: false,
+            geoHint: prev.filled ? null : prev.geoHint,
+            faceVerified: false,
+            faceVerifiedTime: null,
+            status: 'masuk',
+          }));
+        }
+        return today;
+      };
+
+      const raw = await AsyncStorage.getItem('absensi_excel_entries');
+      const parsed = raw ? JSON.parse(raw) : [];
+      const list: any[] = Array.isArray(parsed) ? parsed : [];
+      const localToday = applyList(list);
+
+      // Tarik pembaruan server bila entri hari ini belum ada atau belum terverifikasi wajah
+      // (mis. dibuatkan oleh Admin atau baru diverifikasi di perangkat Web/APK lain)
+      if (!localToday || !localToday.faceVerified) {
+        const remoteApp = await fetchAppData().catch(() => null);
+        if (remoteApp && Array.isArray(remoteApp.absensiEntries)) {
+          await AsyncStorage.setItem('absensi_excel_entries', JSON.stringify(remoteApp.absensiEntries)).catch(() => {});
+          applyList(remoteApp.absensiEntries);
+        }
       }
     } catch {
       setAbsensiInfo({ jamRealtime: null, kegiatan: null, filled: false });
     }
   }, []);
 
+  const runGeofenceCheck = useCallback((interactive = false) => {
+    if (isAdmin) {
+      setAbsensiInfo((prev) => (prev.geoHint ? { ...prev, geoHint: null } : prev));
+      return;
+    }
+    setAbsensiInfo((prev) =>
+      prev.filled || prev.isWeekend ? prev : { ...prev, geoHint: 'Mengecek lokasi GPS area magang…' }
+    );
+    checkAndRecordGeofencePresence(undefined, interactive).then((res) => {
+      if (res.updated) {
+        loadAbsensiInfo();
+        return;
+      }
+      if (res.status === 'outside') {
+        const distTxt = typeof res.distanceMeters === 'number' ? `${res.distanceMeters}m` : '';
+        const radTxt = typeof res.radius === 'number' ? `radius ${res.radius}m` : '';
+        const locName = res.locationName ? `${res.locationName} ` : '';
+        const detail = distTxt && radTxt ? ` (${locName}${distTxt} • ${radTxt})` : '';
+        setAbsensiInfo((prev) =>
+          prev.filled || prev.isWeekend
+            ? prev
+            : { ...prev, geoHint: `Terdeteksi di luar area${detail} — ketuk untuk cek ulang.` }
+        );
+      } else if (res.status === 'denied') {
+        setAbsensiInfo((prev) =>
+          prev.filled || prev.isWeekend
+            ? prev
+            : { ...prev, geoHint: 'Izin lokasi ditolak — ketuk untuk buka pengaturan izin.' }
+        );
+      } else if (res.status === 'services_off') {
+        setAbsensiInfo((prev) =>
+          prev.filled || prev.isWeekend
+            ? prev
+            : { ...prev, geoHint: 'GPS / Lokasi HP belum aktif — nyalakan lokasi lalu ketuk.' }
+        );
+      } else if (res.status === 'error') {
+        setAbsensiInfo((prev) =>
+          prev.filled || prev.isWeekend
+            ? prev
+            : { ...prev, geoHint: 'Sinyal GPS belum terbaca di ruangan — ketuk untuk cek ulang.' }
+        );
+      } else if (res.status === 'idle') {
+        setAbsensiInfo((prev) => (prev.geoHint ? { ...prev, geoHint: null } : prev));
+        loadAbsensiInfo();
+      } else {
+        loadAbsensiInfo();
+      }
+    });
+  }, [isAdmin, loadAbsensiInfo]);
+
   useFocusEffect(
     useCallback(() => {
       loadLocalData();
       loadAbsensiInfo();
       // Deteksi geofence langsung saat masuk Beranda/login meski profil belum dilengkapi
-      checkAndRecordGeofencePresence().then((res) => {
-        if (res.updated) loadAbsensiInfo();
-      });
+      if (!isAdmin) {
+        runGeofenceCheck(true);
+      }
       // Pada APK Android/iOS, sinkronkan pendaftaran background geofencing OS otomatis
       if (Platform.OS !== 'web') {
         syncBackgroundGeofenceRegistration(false).catch(() => {});
       }
-    }, [loadLocalData, loadAbsensiInfo])
+      if (isAdmin) {
+        refreshAdminLateAlerts();
+      }
+    }, [loadLocalData, loadAbsensiInfo, runGeofenceCheck, isAdmin, refreshAdminLateAlerts])
   );
 
-  // Cek geofence berkala tiap 60 detik selama berada di Beranda
+  // Cek geofence & status absensi berkala tiap 60 detik (tanpa spam dialog izin) serta saat kembali ke foreground
   useEffect(() => {
     const t = setInterval(() => {
-      checkAndRecordGeofencePresence().then((res) => {
-        if (res.updated) loadAbsensiInfo();
-      });
+      loadAbsensiInfo();
+      if (!isAdmin) runGeofenceCheck(false);
     }, 60000);
-    return () => clearInterval(t);
-  }, [loadAbsensiInfo]);
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        loadAbsensiInfo();
+        if (!isAdmin) runGeofenceCheck(false);
+      }
+    });
+    return () => {
+      clearInterval(t);
+      sub.remove();
+    };
+  }, [isAdmin, loadAbsensiInfo, runGeofenceCheck]);
 
   useEffect(() => {
     let active = true;
@@ -342,15 +481,24 @@ export default function HomeScreen() {
       const status = await fetchStatus();
       if (!status || !active) return;
       if (lastRevRef.current !== null && status.revision === lastRevRef.current) return;
-      const deviceId = await getDeviceId();
       const data = await fetchRemote();
       if (!data || !active) return;
       lastRevRef.current = status.revision;
       const deletedIds = new Set(data.deletions.map((d) => String(d.id)));
-      const incoming = data.reports.filter((r) => r.ownerDevice !== deviceId);
-      setRemote((prev) => {
+      const incoming = data.reports.filter((r) => !deletedIds.has(String(r.id)));
+      if (deletedIds.size > 0) {
+        setCustom((prev) => prev.filter((c) => !deletedIds.has(String(c.id))));
+        setRemoved((prev) => {
+          const next = new Set(prev);
+          for (const id of deletedIds) {
+            const n = Number(id);
+            if (Number.isFinite(n)) next.add(n);
+          }
+          return Array.from(next);
+        });
+      }
+      setRemote(() => {
         const map = new Map<string, SyncItem>();
-        for (const r of prev) if (!deletedIds.has(String(r.id))) map.set(String(r.id), r);
         for (const r of incoming) map.set(String(r.id), r);
         return [...map.values()];
       });
@@ -675,6 +823,9 @@ export default function HomeScreen() {
                       isSmallMobile={isSmallMobile}
                       isWide={isWide}
                       onPress={() => navigation.navigate('LaporanExcel')}
+                      onVerifyFace={
+                        !isAdmin && currentUser ? () => setShowAttendanceFaceModal(true) : undefined
+                      }
                     />
                   </View>
                 </View>
@@ -689,6 +840,67 @@ export default function HomeScreen() {
               transform: [{ translateY: contentTranslateY }],
             }}
           >
+            {/* Banner Notifikasi Siswa Telat (> 08:00 WIB) khusus Admin */}
+            {isAdmin && lateAlerts && (lateAlerts.todayLateCount > 0 || lateAlerts.unreadCount > 0) && (
+              <PressableScale
+                onPress={() => navigation.navigate('Admin')}
+                accessibilityLabel="Notifikasi siswa telat masuk"
+                style={{ marginHorizontal: horizontalPadding, marginBottom: 14 }}
+              >
+                <View
+                  style={[
+                    styles.lateAlertCard,
+                    {
+                      backgroundColor: isDark ? 'rgba(127, 29, 29, 0.35)' : '#FEF2F2',
+                      borderColor: isDark ? 'rgba(248, 113, 113, 0.45)' : '#FECACA',
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.lateAlertIconBox,
+                      { backgroundColor: isDark ? 'rgba(239, 68, 68, 0.25)' : '#FEE2E2' },
+                    ]}
+                  >
+                    <Ionicons name="notifications-outline" size={20} color="#DC2626" />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <View style={styles.lateAlertHeaderRow}>
+                      <Text
+                        style={[styles.lateAlertTitle, { color: isDark ? '#FCA5A5' : '#991B1B' }]}
+                        numberOfLines={1}
+                      >
+                        {lateAlerts.todayLateCount > 0
+                          ? `${lateAlerts.todayLateCount} Siswa Telat Hari Ini (> ${lateAlerts.cutoff})`
+                          : `${lateAlerts.unreadCount} Notifikasi Telat Belum Dibaca`}
+                      </Text>
+                      {lateAlerts.unreadCount > 0 && (
+                        <View style={styles.lateAlertBadge}>
+                          <Text style={styles.lateAlertBadgeText}>{lateAlerts.unreadCount}</Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text
+                      style={[styles.lateAlertDesc, { color: isDark ? '#FECACA' : '#7F1D1D' }]}
+                      numberOfLines={2}
+                    >
+                      {(() => {
+                        const preview = lateAlerts.notifications
+                          .filter((n) => (lateAlerts.todayLateCount > 0 ? n.isToday : !n.read))
+                          .slice(0, 2);
+                        return preview
+                          .map((n) => `${n.userName} (${n.jamRealtimeMasuk} • telat ${formatLateDuration(n.lateMinutes)})`)
+                          .join(', ');
+                      })()}
+                    </Text>
+                    <Text style={[styles.lateAlertAction, { color: isDark ? '#F87171' : '#DC2626' }]}>
+                      Ketuk untuk lihat detail di Panel Admin →
+                    </Text>
+                  </View>
+                </View>
+              </PressableScale>
+            )}
+
             {/* Section Header: Menu Utama + Widget Sisa Bulan */}
             <View
               style={[
@@ -793,7 +1005,13 @@ export default function HomeScreen() {
                           iconSize={isSmallMobile ? 22 : 24}
                           borderRadius={15}
                           shadowColor={item.shadowColor}
-                          badgeCount={item.label === 'Kegiatan Harian' ? bulanIni : undefined}
+                          badgeCount={
+                            item.label === 'Kegiatan Harian'
+                              ? bulanIni
+                              : item.label === 'Kelola Pengguna'
+                                ? (lateAlerts?.unreadCount || 0) + securityUnreadCount || undefined
+                                : undefined
+                          }
                           badgeColor={COLORS.danger}
                           badgeBorderColor={theme.card}
                         />
@@ -854,18 +1072,10 @@ export default function HomeScreen() {
               })}
             </View>
 
-            {/* ================= TWO-COLUMN DETAIL SECTION (DESKTOP) ================= */}
-            <View
-              style={[
-                isDesktop && styles.desktopTwoCol,
-                {
-                  paddingHorizontal: horizontalPadding,
-                  gap: cardGap,
-                },
-              ]}
-            >
+            {/* ================= DETAIL SECTION: HARI INI ================= */}
+            <View style={{ paddingHorizontal: horizontalPadding }}>
               {/* Aktivitas Hari Ini */}
-              <View style={isDesktop ? styles.desktopCol : undefined}>
+              <View>
                 <View style={styles.sectionHeaderInner}>
                   <View style={styles.sectionTitleGroup}>
                     <View
@@ -1030,133 +1240,33 @@ export default function HomeScreen() {
                   </View>
                 </PressableScale>
               </View>
-
-              {/* Target Pekerjaan */}
-              <View style={isDesktop ? styles.desktopCol : undefined}>
-                <View style={styles.sectionHeaderInner}>
-                  <View style={styles.sectionTitleGroup}>
-                    <View
-                      style={[
-                        styles.sectionDotIcon,
-                        { backgroundColor: isDark ? 'rgba(99, 102, 241, 0.18)' : '#EEF2FF' },
-                      ]}
-                    >
-                      <Ionicons name="briefcase" size={14} color="#6366F1" />
-                    </View>
-                    <Text
-                      style={[
-                        styles.sectionTitle,
-                        { color: theme.text, fontSize: scaleFont(17) },
-                      ]}
-                    >
-                      Pekerjaan
-                    </Text>
-                  </View>
-                  <PressableScale onPress={() => navigation.navigate('Pekerjaan')}>
-                    <View
-                      style={[
-                        styles.seeAllPill,
-                        { backgroundColor: isDark ? 'rgba(59, 130, 246, 0.14)' : '#EBF2FF' },
-                      ]}
-                    >
-                      <Text style={[styles.seeAllText, { color: theme.primary }]}>Lihat Semua</Text>
-                      <Ionicons name="chevron-forward" size={13} color={theme.primary} />
-                    </View>
-                  </PressableScale>
-                </View>
-
-                <PressableScale
-                  onPress={() => navigation.navigate('Pekerjaan')}
-                  accessibilityLabel="Buka daftar pekerjaan magang"
-                >
-                  <View
-                    style={[
-                      styles.detailCard,
-                      {
-                        backgroundColor: theme.card,
-                        borderColor: theme.cardBorder,
-                      },
-                    ]}
-                  >
-                    <LinearGradient
-                      colors={['#6366F1', '#2563EB']}
-                      style={styles.cardAccentStripe}
-                    />
-                    <View style={styles.detailCardBody}>
-                      <GradientIcon
-                        name="file-certificate"
-                        family="mci"
-                        colors={['#6366F1', '#2563EB']}
-                        size={48}
-                        iconSize={24}
-                        borderRadius={15}
-                        shadowColor="#4F46E5"
-                        style={styles.detailIconMargin}
-                      />
-                      <View style={styles.detailInfo}>
-                        <View style={styles.workTitleRow}>
-                          <Text
-                            style={[
-                              styles.detailTitle,
-                              { color: theme.text, fontSize: scaleFont(15) },
-                            ]}
-                            numberOfLines={1}
-                          >
-                            Laporan Akhir Magang
-                          </Text>
-                          <View
-                            style={[
-                              styles.statusMiniTag,
-                              { backgroundColor: isDark ? '#1E293B' : '#EEF2FF' },
-                            ]}
-                          >
-                            <Text style={[styles.statusMiniTagText, { color: '#6366F1' }]}>
-                              Aktif
-                            </Text>
-                          </View>
-                        </View>
-
-                        <View style={styles.checklistItem}>
-                          <Ionicons name="checkmark-circle" size={14} color={theme.primary} />
-                          <Text
-                            style={[styles.checklistText, { color: theme.textSecondary }]}
-                            numberOfLines={1}
-                          >
-                            Rekap kegiatan Juli – Desember 2026
-                          </Text>
-                        </View>
-                        <View style={styles.checklistItem}>
-                          <Ionicons name="checkmark-circle" size={14} color={theme.success} />
-                          <Text
-                            style={[styles.checklistText, { color: theme.textSecondary }]}
-                            numberOfLines={1}
-                          >
-                            Evaluasi dan penyerahan ke pembimbing
-                          </Text>
-                        </View>
-                      </View>
-                      <View
-                        style={[
-                          styles.menuArrowCircle,
-                          {
-                            backgroundColor: isDark
-                              ? 'rgba(255,255,255,0.06)'
-                              : '#F1F5F9',
-                          },
-                        ]}
-                      >
-                        <Ionicons name="chevron-forward" size={16} color={theme.textSecondary} />
-                      </View>
-                    </View>
-                  </View>
-                </PressableScale>
-              </View>
             </View>
 
             <View style={{ height: 28 }} />
           </Animated.View>
         </View>
       </ScrollView>
+
+      {showAttendanceFaceModal && currentUser && (
+        <Modal
+          visible={showAttendanceFaceModal}
+          animationType="slide"
+          onRequestClose={() => setShowAttendanceFaceModal(false)}
+        >
+          <FaceVerificationScreen
+            pending={{ mode: 'attendance_verify', pendingToken: '', user: currentUser }}
+            onSuccess={() => {
+              setShowAttendanceFaceModal(false);
+              loadAbsensiInfo();
+            }}
+            onAttendanceVerified={() => {
+              setShowAttendanceFaceModal(false);
+              loadAbsensiInfo();
+            }}
+            onCancel={() => setShowAttendanceFaceModal(false)}
+          />
+        </Modal>
+      )}
     </SafeAreaView>
   );
 }
@@ -1602,5 +1712,55 @@ const styles = StyleSheet.create({
   checklistText: {
     fontSize: 12,
     flex: 1,
+  },
+  lateAlertCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  lateAlertIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lateAlertHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  lateAlertTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    flex: 1,
+  },
+  lateAlertBadge: {
+    backgroundColor: '#DC2626',
+    borderRadius: 999,
+    minWidth: 22,
+    height: 20,
+    paddingHorizontal: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lateAlertBadgeText: {
+    color: '#fff',
+    fontSize: 10.5,
+    fontWeight: '800',
+  },
+  lateAlertDesc: {
+    fontSize: 11.5,
+    marginTop: 3,
+    lineHeight: 16,
+  },
+  lateAlertAction: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    marginTop: 4,
   },
 });

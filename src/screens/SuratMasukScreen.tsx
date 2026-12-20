@@ -45,6 +45,12 @@ const DRAFT_PHOTOS_KEY = 'kegiatan_harian_draft_photos';
 const TEMPLATES_KEY = 'kegiatan_quick_templates_custom';
 
 const MONTHS = [
+  { key: '1', label: 'Januari' },
+  { key: '2', label: 'Februari' },
+  { key: '3', label: 'Maret' },
+  { key: '4', label: 'April' },
+  { key: '5', label: 'Mei' },
+  { key: '6', label: 'Juni' },
   { key: '7', label: 'Juli' },
   { key: '8', label: 'Agustus' },
   { key: '9', label: 'September' },
@@ -64,8 +70,18 @@ const DEFAULT_TEMPLATES = [
 ];
 
 const MONTH_KEY: Record<string, string> = {
-  jan: '1', feb: '2', mar: '3', apr: '4', mei: '5', jun: '6',
-  jul: '7', ags: '8', sep: '9', okt: '10', nov: '11', des: '12',
+  januari: '1', jan: '1',
+  februari: '2', feb: '2',
+  maret: '3', mar: '3',
+  april: '4', apr: '4',
+  mei: '5',
+  juni: '6', jun: '6',
+  juli: '7', jul: '7',
+  agustus: '8', agu: '8', ags: '8',
+  september: '9', sep: '9',
+  oktober: '10', okt: '10',
+  november: '11', nov: '11',
+  desember: '12', des: '12',
 };
 
 const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
@@ -254,104 +270,148 @@ export default function SuratMasukScreen() {
   const wave2 = useRef(new Animated.Value(0.3)).current;
   const wave3 = useRef(new Animated.Value(0.3)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
+  const waveLoopRef = useRef<Animated.CompositeAnimation | null>(null);
   const recognitionRef = useRef<any>(null);
   const baseTextRef = useRef<string>('');
   const latestTextRef = useRef<string>('');
   const isListeningRef = useRef<boolean>(false);
-  const pressStartTimeRef = useRef<number>(0);
+  const recordingWantActiveRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+  const reopenFormAfterTemplateRef = useRef<boolean>(false);
   const [syncState, setSyncState] = useState<'off' | 'ok' | 'err' | 'syncing'>('off');
   const customItemsRef = useRef<Item[]>([]);
   const removedIdsRef = useRef<number[]>([]);
   const remoteDeletedRef = useRef<string[]>([]);
   const lastRevRef = useRef<number | null>(null);
   const dirtyRef = useRef(true);
+  const hydratedRef = useRef(false);
+  const syncInFlightRef = useRef<Promise<void> | null>(null);
 
   const runSync = useCallback(async () => {
-    const deviceId = await getDeviceId();
-    let pushRev: number | null = null;
-    if (dirtyRef.current) {
-      setSyncState('syncing');
-      const upserts: SyncItem[] = customItemsRef.current.map((i) => ({ ...i, id: String(i.id) }));
-      pushRev = await pushSync(
-        upserts,
-        [...removedIdsRef.current.filter((id) => id >= 100000).map(String), ...remoteDeletedRef.current]
-      );
-      if (pushRev !== null) {
-        dirtyRef.current = false;
-        remoteDeletedRef.current = [];
-      }
-    }
-    const status = await fetchStatus();
-    const needPull = status !== null && (lastRevRef.current === null || status.revision !== lastRevRef.current);
-    if (!needPull) {
-      if (pushRev !== null) lastRevRef.current = pushRev;
-      if (pushRev !== null) setSyncState('ok');
-      return;
-    }
-    if (pushRev === null) setSyncState('syncing');
-    const remote = await fetchRemote();
-    if (!remote) {
-      setSyncState('err');
-      return;
-    }
-    lastRevRef.current = status ? status.revision : pushRev;
-    const deletedIds = new Set(remote.deletions.map((d) => String(d.id)));
+    if (!hydratedRef.current) return;
+    if (syncInFlightRef.current) return syncInFlightRef.current;
 
-    // Terapkan penghapusan seed dari server (id < 100000) ke penyimpanan lokal
-    if (deletedIds.size > 0) {
-      const seedDeletions = [...deletedIds].map(Number).filter((n) => !isNaN(n) && n < 100000);
-      if (seedDeletions.length > 0) {
-        const nextRemoved = Array.from(new Set([...removedIdsRef.current, ...seedDeletions]));
-        removedIdsRef.current = nextRemoved;
-        setRemovedIds(nextRemoved);
-        AsyncStorage.setItem(REMOVED_KEY, JSON.stringify(nextRemoved)).catch(() => {});
-      }
-    }
+    const p = (async () => {
+      try {
+        const deviceId = await getDeviceId();
+        let pushRev: number | null = null;
+        if (dirtyRef.current) {
+          setSyncState('syncing');
+          const upserts: SyncItem[] = customItemsRef.current.map((i) => ({ ...i, id: String(i.id) }));
+          const allDeleted = Array.from(
+            new Set([...removedIdsRef.current.map(String), ...remoteDeletedRef.current])
+          );
+          pushRev = await pushSync(upserts, allDeleted, (uploadedMap) => {
+            // Ganti URI file:// / data: lokal dengan URL permanen /uploads/... agar tidak diunggah ulang tiap sync
+            const nextList = customItemsRef.current.map((item) => {
+              const nextImg = uploadedMap[String(item.id)];
+              return nextImg ? { ...item, image: nextImg } : item;
+            });
+            customItemsRef.current = nextList;
+            if (mountedRef.current) setCustomItems(nextList);
+            AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(nextList)).catch(() => {});
+          });
+          if (pushRev !== null) {
+            dirtyRef.current = false;
+            remoteDeletedRef.current = [];
+          }
+        }
+        const status = await fetchStatus();
+        const needPull = status !== null && (lastRevRef.current === null || status.revision !== lastRevRef.current);
+        if (!needPull) {
+          if (pushRev !== null) lastRevRef.current = pushRev;
+          if (pushRev !== null) setSyncState('ok');
+          return;
+        }
+        if (pushRev === null) setSyncState('syncing');
+        const remote = await fetchRemote();
+        if (!remote) {
+          setSyncState('err');
+          return;
+        }
+        lastRevRef.current = status ? status.revision : pushRev;
+        const deletedIds = new Set(remote.deletions.map((d) => String(d.id)));
 
-    // Impor data remote ke penyimpanan lokal (customItems) agar menjadi milik pengguna sepenuhnya
-    if (Array.isArray(remote.reports) && remote.reports.length > 0) {
-      const currentMap = new Map(customItemsRef.current.map((i) => [String(i.id), i]));
-      let hasNewImports = false;
-      const mergedList = [...customItemsRef.current];
+        // Terapkan penghapusan (baik seed maupun custom) dari server ke penyimpanan lokal
+        if (deletedIds.size > 0) {
+          const numericDeletions = [...deletedIds].map(Number).filter((n) => !isNaN(n));
+          if (numericDeletions.length > 0) {
+            const nextRemoved = Array.from(new Set([...removedIdsRef.current, ...numericDeletions]));
+            removedIdsRef.current = nextRemoved;
+            setRemovedIds(nextRemoved);
+            AsyncStorage.setItem(REMOVED_KEY, JSON.stringify(nextRemoved)).catch(() => {});
+          }
+        }
 
-      for (const r of remote.reports) {
-        if (!deletedIds.has(String(r.id)) && !currentMap.has(String(r.id))) {
-          const itemNumId = isNaN(Number(r.id)) ? Date.now() + Math.floor(Math.random() * 10000) : Number(r.id);
-          const newItem: Item = {
+        // Sinkronkan laporan remote (tambah baru, perbarui perubahan, dan hapus yang sudah dihapus di server)
+        const remoteReports = Array.isArray(remote.reports) ? remote.reports : [];
+        let changedLocal = false;
+        const filteredLocal = customItemsRef.current.filter((i) => {
+          if (deletedIds.has(String(i.id))) {
+            changedLocal = true;
+            return false;
+          }
+          return true;
+        });
+        const mergedMap = new Map<string, Item>(filteredLocal.map((i) => [String(i.id), i]));
+
+        for (const r of remoteReports) {
+          const sid = String(r.id);
+          if (deletedIds.has(sid)) continue;
+          const existing = mergedMap.get(sid);
+          const itemNumId = existing
+            ? existing.id
+            : isNaN(Number(r.id))
+              ? Date.now() + Math.floor(Math.random() * 10000)
+              : Number(r.id);
+          const nextItem: Item = {
             id: itemNumId,
-            title: r.title || 'Catatan kegiatan',
-            from: r.from || 'Laporan Cloud',
-            date: r.date,
-            priority: r.priority || 'Sedang',
-            desc: r.desc || '',
-            image: r.image || undefined,
+            title: r.title || existing?.title || 'Catatan kegiatan',
+            from: r.from || existing?.from || 'Laporan Cloud',
+            date: r.date || existing?.date || todayLabel(),
+            priority: r.priority || existing?.priority || 'Sedang',
+            desc: r.desc ?? existing?.desc ?? '',
+            image: r.image !== undefined ? (r.image || undefined) : existing?.image,
           };
-          mergedList.push(newItem);
-          currentMap.set(String(r.id), newItem);
-          hasNewImports = true;
+          if (
+            !existing ||
+            existing.title !== nextItem.title ||
+            existing.date !== nextItem.date ||
+            existing.desc !== nextItem.desc ||
+            existing.from !== nextItem.from ||
+            existing.priority !== nextItem.priority ||
+            (existing.image || '') !== (nextItem.image || '')
+          ) {
+            mergedMap.set(sid, nextItem);
+            changedLocal = true;
+          }
         }
-      }
 
-      if (hasNewImports) {
-        setCustomItems(mergedList);
-        customItemsRef.current = mergedList;
-        try {
-          await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(mergedList));
-        } catch (e) {
-          console.warn('Gagal menyimpan impor lokal:', e);
+        if (changedLocal) {
+          const mergedList = Array.from(mergedMap.values());
+          customItemsRef.current = mergedList;
+          if (mountedRef.current) setCustomItems(mergedList);
+          try {
+            await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(mergedList));
+          } catch (e) {
+            console.warn('Gagal menyimpan sinkronisasi lokal:', e);
+          }
         }
-      }
-    }
 
-    setRemoteItems((prev) => prev.filter((r) => !deletedIds.has(String(r.id))));
-    const incoming = remote.reports.filter((r) => r.ownerDevice !== deviceId);
-    setRemoteItems((prev) => {
-      const map = new Map<string, SyncItem>();
-      for (const r of prev) map.set(String(r.id), r);
-      for (const r of incoming) map.set(String(r.id), r);
-      return [...map.values()];
-    });
-    setSyncState('ok');
+        const incoming = remoteReports.filter(
+          (r) => !deletedIds.has(String(r.id)) && r.ownerDevice !== deviceId
+        );
+        if (mountedRef.current) {
+          setRemoteItems(incoming);
+          setSyncState('ok');
+        }
+      } finally {
+        syncInFlightRef.current = null;
+      }
+    })();
+
+    syncInFlightRef.current = p;
+    return p;
   }, []);
 
   useEffect(() => {
@@ -372,58 +432,79 @@ export default function SuratMasukScreen() {
   );
 
   useEffect(() => {
-    AsyncStorage.getItem(STORAGE_KEY)
-      .then((raw) => {
-        if (raw) {
-          const items: Item[] = JSON.parse(raw);
-          const cleaned = items.filter((i) => !i.image || !i.image.startsWith('blob:'));
-          if (cleaned.length !== items.length) {
-            AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned));
+    let active = true;
+    (async () => {
+      try {
+        const [rawItems, rawRemoved, rawDrafts, rawTemplates] = await Promise.all([
+          AsyncStorage.getItem(STORAGE_KEY),
+          AsyncStorage.getItem(REMOVED_KEY),
+          AsyncStorage.getItem(DRAFT_PHOTOS_KEY),
+          AsyncStorage.getItem(TEMPLATES_KEY),
+        ]);
+        if (!active) return;
+        if (rawItems) {
+          const items: Item[] = JSON.parse(rawItems);
+          if (Array.isArray(items)) {
+            let strippedBlob = false;
+            const cleaned = items.map((i) => {
+              if (i.image && i.image.startsWith('blob:')) {
+                strippedBlob = true;
+                return { ...i, image: undefined };
+              }
+              return i;
+            });
+            if (strippedBlob) {
+              AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned)).catch(() => {});
+            }
+            customItemsRef.current = cleaned;
+            setCustomItems(cleaned);
           }
-          customItemsRef.current = cleaned;
-          setCustomItems(cleaned);
         }
-      })
-      .catch(() => {});
-    AsyncStorage.getItem(REMOVED_KEY)
-      .then((raw) => {
-        if (raw) {
-          const parsed: number[] = JSON.parse(raw);
-          removedIdsRef.current = parsed;
-          setRemovedIds(parsed);
+        if (rawRemoved) {
+          const parsed = JSON.parse(rawRemoved);
+          if (Array.isArray(parsed)) {
+            removedIdsRef.current = parsed;
+            setRemovedIds(parsed);
+          }
         }
-      })
-      .catch(() => {});
-    AsyncStorage.getItem(DRAFT_PHOTOS_KEY)
-      .then((raw) => {
-        if (raw) setDraftPhotos(JSON.parse(raw));
-      })
-      .catch(() => {});
-    AsyncStorage.getItem(TEMPLATES_KEY)
-      .then((raw) => {
-        if (raw) setQuickTemplates(JSON.parse(raw));
-      })
-      .catch(() => {});
-    fetchAppData()
-      .then((remoteApp) => {
-        if (!remoteApp) return;
-        if (Array.isArray(remoteApp.draftPhotos) && remoteApp.draftPhotos.length > 0) {
-          setDraftPhotos((prev) => {
-            const byId = new Map<string, DraftPhoto>();
-            for (const p of prev) byId.set(p.id, p);
-            for (const r of remoteApp.draftPhotos as DraftPhoto[]) byId.set(r.id, r);
-            const merged = Array.from(byId.values());
-            AsyncStorage.setItem(DRAFT_PHOTOS_KEY, JSON.stringify(merged)).catch(() => {});
-            return merged;
-          });
+        if (rawDrafts) {
+          const parsed = JSON.parse(rawDrafts);
+          if (Array.isArray(parsed)) setDraftPhotos(parsed);
         }
-        if (Array.isArray(remoteApp.quickTemplates) && remoteApp.quickTemplates.length > 0) {
-          setQuickTemplates(remoteApp.quickTemplates);
-          AsyncStorage.setItem(TEMPLATES_KEY, JSON.stringify(remoteApp.quickTemplates)).catch(() => {});
+        if (rawTemplates) {
+          const parsed = JSON.parse(rawTemplates);
+          if (Array.isArray(parsed)) setQuickTemplates(parsed);
         }
-      })
-      .catch(() => {});
-    runSync();
+      } catch {}
+
+      hydratedRef.current = true;
+      runSync();
+
+      fetchAppData()
+        .then((remoteApp) => {
+          if (!active || !remoteApp) return;
+          if (Array.isArray(remoteApp.draftPhotos) && remoteApp.draftPhotos.length > 0) {
+            setDraftPhotos((prev) => {
+              const byId = new Map<string, DraftPhoto>();
+              for (const p of prev) byId.set(p.id, p);
+              for (const r of remoteApp.draftPhotos as DraftPhoto[]) {
+                if (r && r.uri && !r.uri.startsWith('file://')) byId.set(r.id, r);
+              }
+              const merged = Array.from(byId.values());
+              AsyncStorage.setItem(DRAFT_PHOTOS_KEY, JSON.stringify(merged)).catch(() => {});
+              return merged;
+            });
+          }
+          if (Array.isArray(remoteApp.quickTemplates)) {
+            setQuickTemplates(remoteApp.quickTemplates);
+            AsyncStorage.setItem(TEMPLATES_KEY, JSON.stringify(remoteApp.quickTemplates)).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    })();
+    return () => {
+      active = false;
+    };
   }, [runSync]);
 
   const saveTemplates = async (templates: string[]) => {
@@ -534,7 +615,11 @@ export default function SuratMasukScreen() {
     try {
       await AsyncStorage.setItem(DRAFT_PHOTOS_KEY, JSON.stringify(photos));
     } catch {}
-    pushAppData({ draftPhotos: photos }).catch(() => {});
+    // Hanya sinkronkan draf foto yang sudah berupa URL server (jangan push file:// lokal yang tidak bisa dibuka perangkat lain)
+    const cloudDrafts = photos.filter(
+      (p) => p.uri && (p.uri.startsWith('/uploads/') || p.uri.startsWith('http://') || p.uri.startsWith('https://'))
+    );
+    pushAppData({ draftPhotos: cloudDrafts }).catch(() => {});
   };
 
   const collectMultiplePhotos = async () => {
@@ -593,6 +678,9 @@ export default function SuratMasukScreen() {
   };
 
   const closeModal = () => {
+    if (isListeningRef.current || recordingRef.current || recognitionRef.current) {
+      stopVoiceRecording();
+    }
     setModalVisible(false);
     setEditingItem(null);
     setFormDate(todayLabel());
@@ -671,29 +759,35 @@ export default function SuratMasukScreen() {
   };
 
   const startWaveAnimation = () => {
-    Animated.loop(
+    const useNative = Platform.OS !== 'web';
+    waveLoopRef.current?.stop();
+    const loop = Animated.loop(
       Animated.parallel([
         Animated.sequence([
-          Animated.timing(wave1, { toValue: 1, duration: 250, useNativeDriver: true }),
-          Animated.timing(wave1, { toValue: 0.2, duration: 250, useNativeDriver: true }),
+          Animated.timing(wave1, { toValue: 1, duration: 250, useNativeDriver: useNative }),
+          Animated.timing(wave1, { toValue: 0.2, duration: 250, useNativeDriver: useNative }),
         ]),
         Animated.sequence([
-          Animated.timing(wave2, { toValue: 1, duration: 400, useNativeDriver: true }),
-          Animated.timing(wave2, { toValue: 0.2, duration: 400, useNativeDriver: true }),
+          Animated.timing(wave2, { toValue: 1, duration: 400, useNativeDriver: useNative }),
+          Animated.timing(wave2, { toValue: 0.2, duration: 400, useNativeDriver: useNative }),
         ]),
         Animated.sequence([
-          Animated.timing(wave3, { toValue: 1, duration: 200, useNativeDriver: true }),
-          Animated.timing(wave3, { toValue: 0.2, duration: 200, useNativeDriver: true }),
+          Animated.timing(wave3, { toValue: 1, duration: 200, useNativeDriver: useNative }),
+          Animated.timing(wave3, { toValue: 0.2, duration: 200, useNativeDriver: useNative }),
         ]),
         Animated.sequence([
-          Animated.timing(pulseAnim, { toValue: 1.08, duration: 350, useNativeDriver: true }),
-          Animated.timing(pulseAnim, { toValue: 1, duration: 350, useNativeDriver: true }),
+          Animated.timing(pulseAnim, { toValue: 1.08, duration: 350, useNativeDriver: useNative }),
+          Animated.timing(pulseAnim, { toValue: 1, duration: 350, useNativeDriver: useNative }),
         ]),
       ])
-    ).start();
+    );
+    waveLoopRef.current = loop;
+    loop.start();
   };
 
   const stopWaveAnimation = () => {
+    waveLoopRef.current?.stop();
+    waveLoopRef.current = null;
     wave1.stopAnimation();
     wave2.stopAnimation();
     wave3.stopAnimation();
@@ -706,12 +800,38 @@ export default function SuratMasukScreen() {
 
   const recordingRef = useRef<Audio.Recording | null>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      isListeningRef.current = false;
+      recordingWantActiveRef.current = false;
+      waveLoopRef.current?.stop();
+      waveLoopRef.current = null;
+      if (recordingRef.current) {
+        const rec = recordingRef.current;
+        recordingRef.current = null;
+        rec.stopAndUnloadAsync().catch(() => {});
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {}
+        recognitionRef.current = null;
+      }
+    };
+  }, []);
+
   const startVoiceRecording = async () => {
     if (Platform.OS !== 'web') {
       try {
+        recordingWantActiveRef.current = true;
         const permission = await Audio.requestPermissionsAsync();
-        if (!permission.granted) {
-          showAlert('Izin Dibutuhkan', 'Izinkan akses mikrofon untuk merekam suara.');
+        if (!permission.granted || !recordingWantActiveRef.current || !mountedRef.current) {
+          recordingWantActiveRef.current = false;
+          if (!permission.granted) {
+            showAlert('Izin Dibutuhkan', 'Izinkan akses mikrofon untuk merekam suara.');
+          }
           return;
         }
 
@@ -721,6 +841,7 @@ export default function SuratMasukScreen() {
           allowsRecordingIOS: true,
           playsInSilentModeIOS: true,
         });
+        if (!recordingWantActiveRef.current || !mountedRef.current) return;
 
         isListeningRef.current = true;
         setIsListening(true);
@@ -729,9 +850,15 @@ export default function SuratMasukScreen() {
         const { recording } = await Audio.Recording.createAsync(
           Audio.RecordingOptionsPresets.HIGH_QUALITY
         );
+        // Jika pengguna melepas tombol atau menutup layar sebelum perekaman selesai inisialisasi, segera hentikan
+        if (!recordingWantActiveRef.current || !mountedRef.current) {
+          await recording.stopAndUnloadAsync().catch(() => {});
+          return;
+        }
         recordingRef.current = recording;
       } catch (err: any) {
         console.error('Recording error:', err);
+        recordingWantActiveRef.current = false;
         stopVoiceRecording();
       }
       return;
@@ -809,16 +936,18 @@ export default function SuratMasukScreen() {
   };
 
   const stopVoiceRecording = async () => {
+    recordingWantActiveRef.current = false;
     isListeningRef.current = false;
     setIsListening(false);
     stopWaveAnimation();
 
     if (Platform.OS !== 'web' && recordingRef.current) {
+      const rec = recordingRef.current;
+      recordingRef.current = null;
       try {
-        await recordingRef.current.stopAndUnloadAsync();
-        const uri = recordingRef.current.getURI();
-        recordingRef.current = null;
-        if (uri) {
+        await rec.stopAndUnloadAsync();
+        const uri = rec.getURI();
+        if (uri && mountedRef.current) {
           setIsTranscribing(true);
           try {
             const formData = new FormData();
@@ -837,20 +966,29 @@ export default function SuratMasukScreen() {
               body: formData,
             });
 
-            const result = await response.json();
-            if (result && result.text) {
-              const cleanSpeech = result.text.trim();
-              setFormDesc((prev) => (prev ? `${prev} ${cleanSpeech}` : cleanSpeech));
+            if (!response.ok) {
+              showAlert('Transkripsi Gagal', 'Gagal mengubah suara menjadi teks. Coba lagi atau ketik manual.');
+            } else {
+              const result = await response.json().catch(() => null);
+              if (result && result.text && mountedRef.current) {
+                const cleanSpeech = String(result.text).trim();
+                if (cleanSpeech) {
+                  setFormDesc((prev) => (prev ? `${prev} ${cleanSpeech}` : cleanSpeech));
+                }
+              }
             }
           } catch (transcribeErr) {
             console.warn('Transcribe error:', transcribeErr);
+            if (mountedRef.current) {
+              showAlert('Transkripsi Gagal', 'Koneksi terputus saat mengubah suara ke teks.');
+            }
           } finally {
-            setIsTranscribing(false);
+            if (mountedRef.current) setIsTranscribing(false);
           }
         }
       } catch (err) {
         console.warn('Stop recording err:', err);
-        setIsTranscribing(false);
+        if (mountedRef.current) setIsTranscribing(false);
       }
     }
 
@@ -879,13 +1017,14 @@ export default function SuratMasukScreen() {
   };
 
   const handlePttPressOut = () => {
-    if (isListeningRef.current) {
+    recordingWantActiveRef.current = false;
+    if (isListeningRef.current || recordingRef.current) {
       stopVoiceRecording();
     }
   };
 
   const deleteItem = async (item: Item | SyncItem) => {
-    if ('sender' in item && item.ownerDevice) {
+    if ('sender' in item && item.ownerDevice && !customItemsRef.current.some((c) => String(c.id) === String(item.id))) {
       const doDelete = () => {
         dirtyRef.current = true;
         remoteDeletedRef.current = [...remoteDeletedRef.current, String(item.id)];
@@ -904,17 +1043,17 @@ export default function SuratMasukScreen() {
     }
     const it = item as Item;
     removeImageFile(it);
+    const nextRemoved = Array.from(new Set([...removedIdsRef.current, it.id]));
+    setRemovedIds(nextRemoved);
+    removedIdsRef.current = nextRemoved;
+    dirtyRef.current = true;
+    await AsyncStorage.setItem(REMOVED_KEY, JSON.stringify(nextRemoved)).catch(() => {});
     if (it.id >= 100000) {
-      const next = customItems.filter((i) => i.id !== it.id);
+      const next = customItemsRef.current.filter((i) => i.id !== it.id);
       await saveItems(next);
       await logHistory('Laporan dihapus', it.title);
       return;
     }
-    const next = [...removedIds, it.id];
-    setRemovedIds(next);
-    removedIdsRef.current = next;
-    dirtyRef.current = true;
-    await AsyncStorage.setItem(REMOVED_KEY, JSON.stringify(next));
     await logHistory('Laporan dihapus', it.title);
     runSync();
   };
@@ -1146,7 +1285,7 @@ export default function SuratMasukScreen() {
         </KeyboardAvoidingView>
       </Modal>
 
-      <Modal visible={modalVisible} transparent animationType="fade" onRequestClose={() => setModalVisible(false)}>
+      <Modal visible={modalVisible} transparent animationType="fade" onRequestClose={closeModal}>
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable style={StyleSheet.absoluteFill} onPress={closeModal} />
           <View style={[styles.modalCard, { backgroundColor: theme.card }]}>
@@ -1225,7 +1364,15 @@ export default function SuratMasukScreen() {
               {/* Quick Template Chips */}
               <View style={styles.templateSectionHeader}>
                 <Text style={[styles.templateHeaderTitle, { color: theme.primary }]}>⚡ Template Penjelasan Cepat</Text>
-                <Pressable onPress={() => setTemplateModalVisible(true)} hitSlop={6} style={styles.templateManageBtn}>
+                <Pressable
+                  onPress={() => {
+                    reopenFormAfterTemplateRef.current = true;
+                    setModalVisible(false);
+                    setTemplateModalVisible(true);
+                  }}
+                  hitSlop={6}
+                  style={styles.templateManageBtn}
+                >
                   <Ionicons name="settings-outline" size={13} color={theme.primary} />
                   <Text style={[styles.templateManageText, { color: theme.primary }]}>Kelola / Tambah</Text>
                 </Pressable>
@@ -1266,16 +1413,45 @@ export default function SuratMasukScreen() {
       </Modal>
 
       {/* Modal Kelola Custom Template */}
-      <Modal visible={templateModalVisible} transparent animationType="slide" onRequestClose={() => setTemplateModalVisible(false)}>
+      <Modal
+        visible={templateModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          setTemplateModalVisible(false);
+          if (reopenFormAfterTemplateRef.current) {
+            reopenFormAfterTemplateRef.current = false;
+            setModalVisible(true);
+          }
+        }}
+      >
         <KeyboardAvoidingView style={styles.modalOverlay} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setTemplateModalVisible(false)} />
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => {
+              setTemplateModalVisible(false);
+              if (reopenFormAfterTemplateRef.current) {
+                reopenFormAfterTemplateRef.current = false;
+                setModalVisible(true);
+              }
+            }}
+          />
           <View style={[styles.stagingModalCard, { backgroundColor: theme.card }]}>
             <View style={styles.modalHeader}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                 <Ionicons name="sparkles" size={20} color={theme.primary} />
                 <Text style={[styles.modalTitle, { color: theme.text }]}>Kelola Template Penjelasan</Text>
               </View>
-              <Pressable onPress={() => setTemplateModalVisible(false)} hitSlop={8}>
+              <Pressable
+                onPress={() => {
+                  setTemplateModalVisible(false);
+                  if (reopenFormAfterTemplateRef.current) {
+                    reopenFormAfterTemplateRef.current = false;
+                    setModalVisible(true);
+                  }
+                }}
+                hitSlop={8}
+              >
                 <Ionicons name="close" size={22} color={theme.textMuted} />
               </Pressable>
             </View>

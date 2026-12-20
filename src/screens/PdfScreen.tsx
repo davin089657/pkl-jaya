@@ -11,12 +11,19 @@ import * as Sharing from 'expo-sharing';
 import { useThemeMode } from '../context/ThemeContext';
 import { useResponsive } from '../lib/responsive';
 import { isOwnerUser } from '../lib/auth';
+import { fetchRemote, getServerUrl } from '../lib/sync';
 import { showAlert } from '../lib/alert';
 
 const STORAGE_KEY = 'kegiatan_harian_custom';
 const REMOVED_KEY = 'kegiatan_harian_removed';
 
 const MONTHS = [
+  { key: '1', label: 'Januari' },
+  { key: '2', label: 'Februari' },
+  { key: '3', label: 'Maret' },
+  { key: '4', label: 'April' },
+  { key: '5', label: 'Mei' },
+  { key: '6', label: 'Juni' },
   { key: '7', label: 'Juli' },
   { key: '8', label: 'Agustus' },
   { key: '9', label: 'September' },
@@ -26,8 +33,18 @@ const MONTHS = [
 ];
 
 const MONTH_KEY: Record<string, string> = {
-  jan: '1', feb: '2', mar: '3', apr: '4', mei: '5', jun: '6',
-  jul: '7', ags: '8', sep: '9', okt: '10', nov: '11', des: '12',
+  januari: '1', jan: '1',
+  februari: '2', feb: '2',
+  maret: '3', mar: '3',
+  april: '4', apr: '4',
+  mei: '5',
+  juni: '6', jun: '6',
+  juli: '7', jul: '7',
+  agustus: '8', agu: '8', ags: '8',
+  september: '9', sep: '9',
+  oktober: '10', okt: '10',
+  november: '11', nov: '11',
+  desember: '12', des: '12',
 };
 
 function monthKeyOf(dateStr: string): string {
@@ -123,18 +140,25 @@ const toInlineSrc = async (src?: string | null): Promise<string | undefined> => 
   if (!src) return undefined;
   if (src.startsWith('data:')) return src;
   if (src.startsWith('http://') || src.startsWith('https://') || src.startsWith('/uploads/')) {
+    const resolved = src.startsWith('/uploads/')
+      ? `${(await getServerUrl()).replace(/\/+$/, '')}${src}`
+      : src;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
     try {
-      const res = await fetch(src);
-      if (!res.ok) return src;
+      const res = await fetch(resolved, { signal: ctrl.signal });
+      if (!res.ok) return resolved;
       const blob = await res.blob();
       return await new Promise<string>((resolve) => {
         const reader = new FileReader();
-        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : src);
-        reader.onerror = () => resolve(src);
+        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : resolved);
+        reader.onerror = () => resolve(resolved);
         reader.readAsDataURL(blob);
       });
     } catch {
-      return src;
+      return resolved;
+    } finally {
+      clearTimeout(timer);
     }
   }
   if (src.startsWith('file://')) {
@@ -198,27 +222,70 @@ export default function PdfScreen() {
   const [loading, setLoading] = useState(false);
   const [loadingWord, setLoadingWord] = useState(false);
 
-  const loadData = useCallback(() => {
-    AsyncStorage.getItem(STORAGE_KEY)
-      .then((raw) => {
-        if (raw) {
-          const items: Item[] = JSON.parse(raw);
-          const cleaned = items.filter((i) => !i.image || !i.image.startsWith('blob:'));
-          if (cleaned.length !== items.length) {
-            AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned));
+  const loadData = useCallback(async () => {
+    let localItems: Item[] = [];
+    let localRemoved: number[] = [];
+    try {
+      const [rawItems, rawRemoved] = await Promise.all([
+        AsyncStorage.getItem(STORAGE_KEY),
+        AsyncStorage.getItem(REMOVED_KEY),
+      ]);
+      if (rawItems) {
+        const parsed = JSON.parse(rawItems);
+        if (Array.isArray(parsed)) {
+          let changed = false;
+          localItems = parsed.map((i: Item) => {
+            if (i.image && i.image.startsWith('blob:')) {
+              changed = true;
+              return { ...i, image: undefined };
+            }
+            return i;
+          });
+          if (changed) {
+            AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(localItems)).catch(() => {});
           }
-          setCustomItems(cleaned);
-        } else {
-          setCustomItems([]);
         }
-      })
-      .catch(() => {});
-    AsyncStorage.getItem(REMOVED_KEY)
-      .then((raw) => {
-        if (raw) setRemovedIds(JSON.parse(raw));
-        else setRemovedIds([]);
-      })
-      .catch(() => {});
+      }
+      if (rawRemoved) {
+        const parsedRem = JSON.parse(rawRemoved);
+        if (Array.isArray(parsedRem)) localRemoved = parsedRem;
+      }
+    } catch {}
+
+    setCustomItems(localItems);
+    setRemovedIds(localRemoved);
+
+    // Gabungkan juga laporan dari server (penting jika perangkat baru login & cache lokal belum penuh)
+    try {
+      const remote = await fetchRemote();
+      if (remote && Array.isArray(remote.reports)) {
+        const deletedIds = new Set(remote.deletions.map((d) => String(d.id)));
+        const byId = new Map<string, Item>();
+        for (const it of localItems) {
+          if (!deletedIds.has(String(it.id))) byId.set(String(it.id), it);
+        }
+        for (const r of remote.reports) {
+          const sid = String(r.id);
+          if (deletedIds.has(sid)) continue;
+          const numId = isNaN(Number(r.id)) ? Date.now() : Number(r.id);
+          byId.set(sid, {
+            id: numId,
+            title: r.title || 'Catatan kegiatan',
+            from: r.from || 'Laporan Cloud',
+            date: r.date,
+            priority: r.priority || 'Sedang',
+            desc: r.desc || '',
+            image: r.image || undefined,
+          });
+        }
+        const merged = Array.from(byId.values());
+        setCustomItems(merged);
+        const remoteSeedDel = [...deletedIds].map(Number).filter((n) => !isNaN(n) && n < 100000);
+        if (remoteSeedDel.length > 0) {
+          setRemovedIds(Array.from(new Set([...localRemoved, ...remoteSeedDel])));
+        }
+      }
+    } catch {}
   }, []);
 
   useEffect(() => {
@@ -248,11 +315,11 @@ export default function PdfScreen() {
 
   const monthLabel =
     selectedMonth === 'all'
-      ? 'Juli - Desember'
+      ? 'Semua Bulan'
       : MONTHS.find((m) => m.key === selectedMonth)?.label ?? '';
 
   const handleGenerate = async () => {
-    if (data.length === 0) return;
+    if (data.length === 0 || loading) return;
     setLoading(true);
     try {
       const html = await buildHtml(data, monthLabel);
@@ -265,19 +332,42 @@ export default function PdfScreen() {
         iframe.style.height = '0';
         iframe.style.border = '0';
         document.body.appendChild(iframe);
-        const doc = iframe.contentWindow?.document;
-        if (doc) {
+        const win = iframe.contentWindow;
+        const doc = win?.document;
+        if (doc && win) {
           doc.open();
           doc.write(html);
           doc.close();
-          await new Promise((r) => setTimeout(r, 350));
-          iframe.contentWindow?.focus();
-          iframe.contentWindow?.print();
-          setTimeout(() => {
+          const imgs = Array.from(doc.images || []);
+          if (imgs.length > 0) {
+            await Promise.race([
+              Promise.all(
+                imgs.map((img) =>
+                  img.complete
+                    ? Promise.resolve()
+                    : new Promise<void>((res) => {
+                        img.onload = () => res();
+                        img.onerror = () => res();
+                      })
+                )
+              ),
+              new Promise((r) => setTimeout(r, 3000)),
+            ]);
+          } else {
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          let cleaned = false;
+          const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
             try {
-              document.body.removeChild(iframe);
+              if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
             } catch {}
-          }, 2000);
+          };
+          win.addEventListener('afterprint', cleanup, { once: true });
+          win.focus();
+          win.print();
+          setTimeout(cleanup, 15000);
         } else {
           await Print.printAsync({ html });
         }
@@ -378,7 +468,7 @@ export default function PdfScreen() {
             <Button
               mode="contained"
               loading={loading}
-              disabled={data.length === 0 || loadingWord}
+              disabled={data.length === 0 || loading || loadingWord}
               icon="file-pdf-box"
               onPress={handleGenerate}
               style={[styles.generateButton, { backgroundColor: theme.primary }]}
@@ -389,7 +479,7 @@ export default function PdfScreen() {
             <Button
               mode="outlined"
               loading={loadingWord}
-              disabled={data.length === 0 || loading}
+              disabled={data.length === 0 || loading || loadingWord}
               icon="file-word-box"
               onPress={handleGenerateWord}
               style={[styles.wordButton, { backgroundColor: theme.card, borderColor: theme.primary }]}

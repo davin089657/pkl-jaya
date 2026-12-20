@@ -3,13 +3,39 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import * as Notifications from 'expo-notifications';
-import { fetchGeofenceSettings, fetchAppData, pushAppData, GeofenceSettings } from './sync';
-import { getStoredUser } from './auth';
+import { fetchGeofenceList, fetchGeofenceListSafe, fetchAppData, pushAppData, GeofenceSettings, GeofenceZone } from './sync';
+import { getStoredUser, onLogoutEvent } from './auth';
 
 const ENTRIES_KEY = 'absensi_excel_entries';
 export const GEOFENCE_DONE_DATE_KEY = 'geofence_recorded_date';
 export const GEOFENCE_TASK_NAME = 'PKL_JAYA_BACKGROUND_GEOFENCE';
 const GEOFENCE_REGION_KEY = 'geofence_registered_region';
+const NOTIF_CHANNEL_ID = 'pkl-jaya-absensi';
+
+if (Platform.OS !== 'web') {
+  try {
+    Notifications.setNotificationHandler({
+      handleNotification: async () => ({
+        shouldShowAlert: true,
+        shouldShowBanner: true,
+        shouldShowList: true,
+        shouldPlaySound: true,
+        shouldSetBadge: false,
+      }),
+    });
+  } catch {}
+}
+
+async function ensureAndroidNotificationChannel(): Promise<void> {
+  if (Platform.OS !== 'android') return;
+  try {
+    await Notifications.setNotificationChannelAsync(NOTIF_CHANNEL_ID, {
+      name: 'Absensi & Peringatan PKL Jaya',
+      importance: Notifications.AndroidImportance.HIGH,
+      sound: 'default',
+    });
+  } catch {}
+}
 
 const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
 
@@ -17,17 +43,91 @@ export type GeoCheckStatus = 'idle' | 'checking' | 'inside' | 'outside' | 'denie
 export type BgGeofenceState = 'unsupported' | 'active' | 'permission_needed' | 'no_config' | 'admin' | 'error';
 
 export type LocationPositionResult =
-  | { ok: true; latitude: number; longitude: number }
+  | { ok: true; latitude: number; longitude: number; accuracy?: number }
   | { ok: false; reason: 'denied' | 'services_off' | 'error'; canAskAgain?: boolean };
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('LOCATION_TIMEOUT')), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+export interface MultiGeofenceMatch {
+  inside: boolean;
+  matchedZone: GeofenceZone | null;
+  distanceMeters: number;
+  nearestZone: GeofenceZone | null;
+  nearestDistanceMeters: number;
+}
+
+export function findBestGeofenceMatch(
+  lat: number,
+  lng: number,
+  zones: GeofenceZone[],
+  accuracyMeters?: number
+): MultiGeofenceMatch {
+  let matchedZone: GeofenceZone | null = null;
+  let matchedDist = Infinity;
+  let nearestZone: GeofenceZone | null = null;
+  let nearestDist = Infinity;
+  for (const z of zones) {
+    const dist = Math.round(distanceMeters(lat, lng, z.lat, z.lng));
+    if (dist < nearestDist) {
+      nearestDist = dist;
+      nearestZone = z;
+    }
+    if (isWithinGeofence(dist, z.radius, accuracyMeters) && dist < matchedDist) {
+      matchedDist = dist;
+      matchedZone = z;
+    }
+  }
+  if (matchedZone) {
+    return {
+      inside: true,
+      matchedZone,
+      distanceMeters: matchedDist,
+      nearestZone,
+      nearestDistanceMeters: nearestDist,
+    };
+  }
+  return {
+    inside: false,
+    matchedZone: null,
+    distanceMeters: Number.isFinite(nearestDist) ? nearestDist : 0,
+    nearestZone,
+    nearestDistanceMeters: Number.isFinite(nearestDist) ? nearestDist : 0,
+  };
+}
+
 /**
- * Ambil posisi GPS secara aman di Web maupun Android/iOS APK:
- * - Web: langsung memakai navigator.geolocation (menghindari bug navigator.permissions.query di Safari/WebView)
- *   serta fallback akurasi standar jika highAccuracy timeout di dalam ruangan.
- * - Native: cek status GPS HP (hasServicesEnabledAsync), minta izin foreground dengan info canAskAgain,
- *   serta fallback ke getLastKnownPositionAsync jika getCurrentPositionAsync timeout.
+ * Toleransi jitter GPS dalam ruangan (maks +30m dari setengah akurasi perangkat),
+ * diselaraskan persis dengan validasi geofence di sisi server.
  */
-export async function getLocationPositionSafe(): Promise<LocationPositionResult> {
+export function isWithinGeofence(distMeters: number, radiusMeters: number, accuracyMeters?: number): boolean {
+  const tolerance =
+    typeof accuracyMeters === 'number' && Number.isFinite(accuracyMeters) && accuracyMeters > 0
+      ? Math.min(30, Math.round(accuracyMeters * 0.5))
+      : 0;
+  return distMeters <= radiusMeters + tolerance;
+}
+
+/**
+ * Ambil posisi GPS secara aman & anti-hang di Web maupun Android/iOS APK:
+ * - Web: navigator.geolocation highAccuracy lalu fallback akurasi standar untuk indoor/laptop.
+ * - Native: cek GPS aktif & izin foreground (hanya meminta popup izin bila interactive=true),
+ *   lalu coba High (5.5s) -> Balanced (5s) -> Low (4s) -> fallback getLastKnownPositionAsync (hingga 10 menit).
+ */
+export async function getLocationPositionSafe(interactive = true): Promise<LocationPositionResult> {
   if (Platform.OS === 'web') {
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
       return { ok: false, reason: 'services_off', canAskAgain: false };
@@ -39,6 +139,7 @@ export async function getLocationPositionSafe(): Promise<LocationPositionResult>
             ok: true,
             latitude: pos.coords.latitude,
             longitude: pos.coords.longitude,
+            accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : undefined,
           }),
         (err) => {
           if (err && err.code === 1) {
@@ -52,6 +153,7 @@ export async function getLocationPositionSafe(): Promise<LocationPositionResult>
                 ok: true,
                 latitude: pos2.coords.latitude,
                 longitude: pos2.coords.longitude,
+                accuracy: typeof pos2.coords.accuracy === 'number' ? pos2.coords.accuracy : undefined,
               }),
             (err2) => {
               resolve({
@@ -60,22 +162,22 @@ export async function getLocationPositionSafe(): Promise<LocationPositionResult>
                 canAskAgain: false,
               });
             },
-            { enableHighAccuracy: false, timeout: 12000, maximumAge: 60000 }
+            { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
           );
         },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 }
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 }
       );
     });
   }
 
   try {
-    const servicesOn = await Location.hasServicesEnabledAsync().catch(() => true);
+    const servicesOn = await withTimeout(Location.hasServicesEnabledAsync(), 4000).catch(() => true);
     if (!servicesOn) {
       return { ok: false, reason: 'services_off', canAskAgain: true };
     }
     const currentPerm = await Location.getForegroundPermissionsAsync();
     let finalPerm = currentPerm;
-    if (currentPerm.status !== 'granted') {
+    if (currentPerm.status !== 'granted' && interactive) {
       finalPerm = await Location.requestForegroundPermissionsAsync();
     }
     if (finalPerm.status !== 'granted') {
@@ -85,24 +187,69 @@ export async function getLocationPositionSafe(): Promise<LocationPositionResult>
         canAskAgain: finalPerm.canAskAgain,
       };
     }
-    try {
-      const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-      return { ok: true, latitude: pos.coords.latitude, longitude: pos.coords.longitude };
-    } catch {
-      const last = await Location.getLastKnownPositionAsync({ maxAge: 120000 }).catch(() => null);
-      if (last) {
-        return { ok: true, latitude: last.coords.latitude, longitude: last.coords.longitude };
-      }
-      return { ok: false, reason: 'error', canAskAgain: true };
+
+    // Coba bertahap dengan timeout tegas agar tidak pernah macet di dalam ruangan beton/bandara
+    const attempts: Array<{ accuracy: Location.Accuracy; timeoutMs: number }> = [
+      { accuracy: Location.Accuracy.High, timeoutMs: 5500 },
+      { accuracy: Location.Accuracy.Balanced, timeoutMs: 5000 },
+      { accuracy: Location.Accuracy.Low, timeoutMs: 4000 },
+    ];
+    for (const attempt of attempts) {
+      try {
+        const pos = await withTimeout(
+          Location.getCurrentPositionAsync({ accuracy: attempt.accuracy }),
+          attempt.timeoutMs
+        );
+        if (pos?.coords) {
+          return {
+            ok: true,
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : undefined,
+          };
+        }
+      } catch {}
     }
+
+    const last = await withTimeout(
+      Location.getLastKnownPositionAsync({ maxAge: 600000 }),
+      3000
+    ).catch(() => null);
+    if (last?.coords) {
+      return {
+        ok: true,
+        latitude: last.coords.latitude,
+        longitude: last.coords.longitude,
+        accuracy: typeof last.coords.accuracy === 'number' ? last.coords.accuracy : undefined,
+      };
+    }
+    return { ok: false, reason: 'error', canAskAgain: true };
   } catch {
     return { ok: false, reason: 'error', canAskAgain: true };
   }
 }
 
+function getWibDateParts(baseDate: Date = new Date()): {
+  year: number;
+  month: number;
+  day: number;
+  hours: number;
+  minutes: number;
+} {
+  // WIB selalu UTC+7 tanpa DST — konsisten dengan waktu WIB di sisi server
+  const wib = new Date(baseDate.getTime() + 7 * 60 * 60 * 1000);
+  return {
+    year: wib.getUTCFullYear(),
+    month: wib.getUTCMonth() + 1,
+    day: wib.getUTCDate(),
+    hours: wib.getUTCHours(),
+    minutes: wib.getUTCMinutes(),
+  };
+}
+
 export function todayISO(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const { year, month, day } = getWibDateParts();
+  return `${year}-${pad(month)}-${pad(day)}`;
 }
 
 export function isWeekendISO(iso: string): boolean {
@@ -136,6 +283,53 @@ export function getStaticTimes(iso: string): { masuk: string; keluar: string } {
 }
 
 /**
+ * Muat daftar absensi lokal + tarik dari server jika entri hari ini belum ada di cache lokal,
+ * agar perpindahan akun (mis. Admin -> Logout -> User) atau perangkat baru tidak pernah
+ * menimpa riwayat lama maupun terkunci oleh flag tanggal usang.
+ */
+async function loadFreshEntriesForToday(iso: string): Promise<any[]> {
+  let list: any[] = [];
+  try {
+    const rawEntries = await AsyncStorage.getItem(ENTRIES_KEY);
+    const parsed = rawEntries ? JSON.parse(rawEntries) : [];
+    list = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    list = [];
+  }
+  const hasTodayLocally = list.some((e) => e && e.date === iso);
+  if (list.length === 0 || !hasTodayLocally) {
+    const remote = await fetchAppData().catch(() => null);
+    if (remote && Array.isArray(remote.absensiEntries) && remote.absensiEntries.length > 0) {
+      const byKey = new Map<string, any>();
+      for (const e of list) {
+        if (e && (e.date || e.id)) byKey.set(e.date ? `d:${e.date}` : `id:${e.id}`, e);
+      }
+      for (const r of remote.absensiEntries) {
+        if (r && (r.date || r.id)) {
+          const key = r.date ? `d:${r.date}` : `id:${r.id}`;
+          const prev = byKey.get(key);
+          byKey.set(key, {
+            ...r,
+            kegiatan: r.kegiatan || prev?.kegiatan || '',
+            keterangan: r.keterangan || prev?.keterangan || '',
+          });
+        }
+      }
+      list = Array.from(byKey.values());
+      await AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(list)).catch(() => {});
+    }
+  }
+  return list;
+}
+
+let recordInFlightPromise: Promise<{
+  updated: boolean;
+  hhmm?: string;
+  entries?: any[];
+  rev?: number;
+}> | null = null;
+
+/**
  * Catat kehadiran realtime hari ini (maksimal 1 kali per hari, tetap berjalan meski profil belum diisi).
  */
 async function recordPresenceOnceToday(notifyUser: boolean): Promise<{
@@ -144,101 +338,125 @@ async function recordPresenceOnceToday(notifyUser: boolean): Promise<{
   entries?: any[];
   rev?: number;
 }> {
-  const user = await getStoredUser();
-  if (!user || user.role === 'admin') {
-    return { updated: false };
+  if (recordInFlightPromise) {
+    return recordInFlightPromise;
   }
 
-  const iso = todayISO();
-  // Sabtu & Minggu otomatis libur — tidak mencatat absensi geofence
-  if (isWeekendISO(iso)) {
-    return { updated: false };
-  }
-  const [doneDate, rawEntries] = await Promise.all([
-    AsyncStorage.getItem(GEOFENCE_DONE_DATE_KEY),
-    AsyncStorage.getItem(ENTRIES_KEY),
-  ]);
-  let list: any[] = rawEntries ? JSON.parse(rawEntries) : [];
-  // Jika cache lokal masih kosong (mis. baru login di perangkat/browser baru), tarik data server dulu agar tidak pernah menimpa riwayat lama
-  if (list.length === 0) {
-    const remote = await fetchAppData().catch(() => null);
-    if (remote && Array.isArray(remote.absensiEntries) && remote.absensiEntries.length > 0) {
-      list = remote.absensiEntries;
-      await AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(list)).catch(() => {});
-    }
-  }
-  const existing = list.find((e) => e.date === iso);
-  const alreadyDoneToday =
-    doneDate === iso ||
-    (existing && ((existing.status ?? 'masuk') !== 'masuk' || Boolean(existing.jamRealtimeMasuk)));
+  let runPromise: Promise<{
+    updated: boolean;
+    hhmm?: string;
+    entries?: any[];
+    rev?: number;
+  }> | null = null;
 
-  if (alreadyDoneToday) {
-    if (doneDate !== iso && existing?.jamRealtimeMasuk) {
-      await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
-    }
-    return { updated: false };
-  }
-
-  const nowTime = new Date();
-  const hhmm = `${pad(nowTime.getHours())}:${pad(nowTime.getMinutes())}`;
-
-  let nextList: any[] | null = null;
-  if (existing) {
-    const status = existing.status ?? 'masuk';
-    if (status === 'masuk' && !existing.jamRealtimeMasuk) {
-      nextList = list.map((e) => (e.id === existing.id ? { ...e, jamRealtimeMasuk: hhmm } : e));
-    }
-  } else {
-    const times = getStaticTimes(iso);
-    const entry = {
-      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      date: iso,
-      status: 'masuk',
-      jamStatikMasuk: times.masuk,
-      jamRealtimeMasuk: hhmm,
-      jamKeluar: times.keluar,
-      kegiatan: '',
-      keterangan: '',
-    };
-    nextList = [entry, ...list];
-  }
-
-  if (!nextList) {
-    await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
-    return { updated: false };
-  }
-
-  await Promise.all([
-    AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(nextList)),
-    AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso),
-  ]);
-
-  const res = await pushAppData({ absensiEntries: nextList }).catch(() => null);
-  const finalList =
-    res && Array.isArray(res.absensiEntries) && res.absensiEntries.length > 0 ? res.absensiEntries : nextList;
-  if (finalList !== nextList) {
-    await AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(finalList)).catch(() => {});
-  }
-
-  if (notifyUser && Platform.OS !== 'web') {
+  runPromise = (async () => {
     try {
-      await Notifications.scheduleNotificationAsync({
-        content: {
-          title: 'Absensi Magang Tercatat Otomatis',
-          body: `Jam kedatangan realtime Anda (${hhmm} WIB) sudah tercatat di lokasi magang.`,
-          sound: true,
-        },
-        trigger: null,
-      });
-    } catch {}
-  }
+      const user = await getStoredUser();
+      if (!user || user.role === 'admin') {
+        return { updated: false };
+      }
 
-  return {
-    updated: true,
-    hhmm,
-    entries: finalList,
-    rev: res && typeof res.rev === 'number' ? res.rev : undefined,
-  };
+      const iso = todayISO();
+      // Sabtu & Minggu otomatis libur — tidak mencatat absensi geofence
+      if (isWeekendISO(iso)) {
+        return { updated: false };
+      }
+      const list = await loadFreshEntriesForToday(iso);
+      const existing = list.find((e) => e && e.date === iso);
+      const alreadyDoneToday = Boolean(
+        existing && ((existing.status ?? 'masuk') !== 'masuk' || Boolean(existing.jamRealtimeMasuk))
+      );
+
+      if (alreadyDoneToday) {
+        if ((await getStoredUser())?.sub === user.sub) {
+          await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
+        }
+        return { updated: false, entries: list };
+      }
+
+      const wib = getWibDateParts();
+      const hhmm = `${pad(wib.hours)}:${pad(wib.minutes)}`;
+
+      let nextList: any[] | null = null;
+      if (existing) {
+        const status = existing.status ?? 'masuk';
+        if (status === 'masuk' && !existing.jamRealtimeMasuk) {
+          nextList = list.map((e) => (e.id === existing.id ? { ...e, jamRealtimeMasuk: hhmm } : e));
+        }
+      } else {
+        const times = getStaticTimes(iso);
+        const entry = {
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          date: iso,
+          status: 'masuk',
+          jamStatikMasuk: times.masuk,
+          jamRealtimeMasuk: hhmm,
+          jamKeluar: times.keluar,
+          kegiatan: '',
+          keterangan: '',
+        };
+        nextList = [entry, ...list];
+      }
+
+      if (!nextList) {
+        if ((await getStoredUser())?.sub === user.sub) {
+          await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
+        }
+        return { updated: false, entries: list };
+      }
+
+      // Pastikan akun tidak berpindah saat proses async berjalan
+      if ((await getStoredUser())?.sub !== user.sub) {
+        return { updated: false };
+      }
+
+      await Promise.all([
+        AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(nextList)),
+        AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso),
+      ]);
+
+      const res = await pushAppData({ absensiEntries: nextList }).catch(() => null);
+      if ((await getStoredUser())?.sub !== user.sub) {
+        return { updated: false };
+      }
+      const finalList =
+        res && Array.isArray(res.absensiEntries) && res.absensiEntries.length > 0 ? res.absensiEntries : nextList;
+      if (finalList !== nextList) {
+        await AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(finalList)).catch(() => {});
+      }
+
+      if (notifyUser && Platform.OS !== 'web') {
+        try {
+          const perm = await Notifications.getPermissionsAsync();
+          if (perm.status === 'granted') {
+            await ensureAndroidNotificationChannel();
+            await Notifications.scheduleNotificationAsync({
+              content: {
+                title: 'Absensi Magang Tercatat Otomatis',
+                body: `Jam kedatangan realtime Anda (${hhmm} WIB) sudah tercatat di lokasi magang.`,
+                sound: true,
+              },
+              trigger: null,
+            });
+          }
+        } catch {}
+      }
+
+      return {
+        updated: true,
+        hhmm,
+        entries: finalList,
+        rev: res && typeof res.rev === 'number' ? res.rev : undefined,
+      };
+    } finally {
+      if (recordInFlightPromise === runPromise) {
+        recordInFlightPromise = null;
+      }
+    }
+  })();
+
+  recordInFlightPromise = runPromise;
+  return runPromise;
 }
 
 // Daftarkan Background Geofencing Task di top-level (Android & iOS APK/Native)
@@ -260,12 +478,12 @@ if (Platform.OS !== 'web') {
 }
 
 /**
- * Daftarkan/perbarui area background geofencing OS (Android/iOS) agar absen tetap tercatat
- * otomatis saat peserta masuk area magang meskipun aplikasi sedang tertutup.
+ * Daftarkan/perbarui seluruh area background geofencing OS (Android/iOS) — mis. Kantor 50m, Terminal 100m, dst.
+ * agar absen tetap tercatat otomatis saat peserta masuk salah satu lokasi magang meskipun aplikasi tertutup.
  */
 export async function syncBackgroundGeofenceRegistration(
   requestInteractivePermission = false
-): Promise<{ state: BgGeofenceState; radius?: number }> {
+): Promise<{ state: BgGeofenceState; radius?: number; zoneCount?: number }> {
   if (Platform.OS === 'web') {
     return { state: 'unsupported' };
   }
@@ -276,11 +494,21 @@ export async function syncBackgroundGeofenceRegistration(
       if (running) {
         await Location.stopGeofencingAsync(GEOFENCE_TASK_NAME).catch(() => {});
       }
-      return { state: 'admin' };
+      await AsyncStorage.removeItem(GEOFENCE_REGION_KEY).catch(() => {});
+      return { state: user?.role === 'admin' ? 'admin' : 'unsupported' };
     }
 
-    const cfg = await fetchGeofenceSettings();
-    if (!cfg || !Number.isFinite(cfg.lat) || !Number.isFinite(cfg.lng)) {
+    const zonesRes = await fetchGeofenceListSafe();
+    if (!zonesRes.ok) {
+      return { state: 'error' };
+    }
+    const zones = zonesRes.zones;
+    if (!zones.length) {
+      const running = await Location.hasStartedGeofencingAsync(GEOFENCE_TASK_NAME).catch(() => false);
+      if (running) {
+        await Location.stopGeofencingAsync(GEOFENCE_TASK_NAME).catch(() => {});
+      }
+      await AsyncStorage.removeItem(GEOFENCE_REGION_KEY).catch(() => {});
       return { state: 'no_config' };
     }
 
@@ -298,9 +526,18 @@ export async function syncBackgroundGeofenceRegistration(
       return { state: 'permission_needed' };
     }
 
-    // Android Geofencing API merekomendasikan radius minimal ~50m agar stabil di latar belakang
-    const effectiveRadius = Math.max(50, Math.round(cfg.radius || 150));
-    const regionSignature = `${cfg.lat.toFixed(6)},${cfg.lng.toFixed(6)},${effectiveRadius}`;
+    // Daftarkan semua zona sekaligus (maks 20 titik sesuai batas OS) dengan radius masing-masing (min 50m untuk OS)
+    const regions = zones.slice(0, 20).map((z, idx) => ({
+      identifier: `pkl-jaya-${z.id || idx + 1}`,
+      latitude: z.lat,
+      longitude: z.lng,
+      radius: Math.max(50, Math.round(z.radius || 150)),
+      notifyOnEnter: true,
+      notifyOnExit: false,
+    }));
+    const regionSignature = regions
+      .map((r) => `${r.identifier}:${r.latitude.toFixed(6)},${r.longitude.toFixed(6)},${r.radius}`)
+      .join('|');
     const [alreadyStarted, lastSignature] = await Promise.all([
       Location.hasStartedGeofencingAsync(GEOFENCE_TASK_NAME).catch(() => false),
       AsyncStorage.getItem(GEOFENCE_REGION_KEY).catch(() => null),
@@ -310,92 +547,139 @@ export async function syncBackgroundGeofenceRegistration(
       if (alreadyStarted) {
         await Location.stopGeofencingAsync(GEOFENCE_TASK_NAME).catch(() => {});
       }
-      await Location.startGeofencingAsync(GEOFENCE_TASK_NAME, [
-        {
-          identifier: 'pkl-jaya-office',
-          latitude: cfg.lat,
-          longitude: cfg.lng,
-          radius: effectiveRadius,
-          notifyOnEnter: true,
-          notifyOnExit: false,
-        },
-      ]);
+      await Location.startGeofencingAsync(GEOFENCE_TASK_NAME, regions);
       await AsyncStorage.setItem(GEOFENCE_REGION_KEY, regionSignature).catch(() => {});
     }
 
-    return { state: 'active', radius: effectiveRadius };
+    return { state: 'active', radius: regions[0]?.radius, zoneCount: regions.length };
   } catch {
     return { state: 'error' };
   }
 }
 
-let inFlightCheck: Promise<{ status: GeoCheckStatus; updated: boolean; entries?: any[]; rev?: number }> | null = null;
+export interface GeofenceCheckResult {
+  status: GeoCheckStatus;
+  updated: boolean;
+  distanceMeters?: number;
+  radius?: number;
+  locationName?: string;
+  entries?: any[];
+  rev?: number;
+}
+
+let inFlightCheck: Promise<GeofenceCheckResult> | null = null;
+
+// Pastikan perpindahan akun (Admin -> Logout -> User) langsung membersihkan state & menghentikan geofence OS lama
+onLogoutEvent(() => {
+  inFlightCheck = null;
+  recordInFlightPromise = null;
+  if (Platform.OS !== 'web') {
+    Location.hasStartedGeofencingAsync(GEOFENCE_TASK_NAME)
+      .then((running) => {
+        if (running) return Location.stopGeofencingAsync(GEOFENCE_TASK_NAME);
+      })
+      .catch(() => {});
+  }
+});
 
 /**
  * Deteksi lokasi geofence foreground (saat membuka Web/APK) & catat jam realtime 1x per hari.
  */
 export async function checkAndRecordGeofencePresence(
-  geofenceOverride?: GeofenceSettings | null
-): Promise<{ status: GeoCheckStatus; updated: boolean; entries?: any[]; rev?: number }> {
-  if (inFlightCheck) return inFlightCheck;
+  geofenceOverride?: GeofenceZone[] | GeofenceSettings | null,
+  interactive = true
+): Promise<GeofenceCheckResult> {
+  if (inFlightCheck) {
+    return inFlightCheck;
+  }
 
-  inFlightCheck = (async () => {
+  let currentRun: Promise<GeofenceCheckResult> | null = null;
+  currentRun = (async (): Promise<GeofenceCheckResult> => {
     try {
       const user = await getStoredUser();
       if (!user || user.role === 'admin') {
-        return { status: 'idle' as GeoCheckStatus, updated: false };
+        return { status: 'idle', updated: false };
       }
 
       // Geofence sehari cukup 1 kali; Sabtu & Minggu otomatis libur tanpa cek GPS
       const iso = todayISO();
       if (isWeekendISO(iso)) {
-        return { status: 'idle' as GeoCheckStatus, updated: false };
+        return { status: 'idle', updated: false };
       }
-      const [doneDate, rawEntries] = await Promise.all([
-        AsyncStorage.getItem(GEOFENCE_DONE_DATE_KEY),
-        AsyncStorage.getItem(ENTRIES_KEY),
-      ]);
-      const list: any[] = rawEntries ? JSON.parse(rawEntries) : [];
-      const existing = list.find((e) => e.date === iso);
-      const alreadyDoneToday =
-        doneDate === iso ||
-        (existing && ((existing.status ?? 'masuk') !== 'masuk' || Boolean(existing.jamRealtimeMasuk)));
-      if (alreadyDoneToday) {
-        if (doneDate !== iso && existing?.jamRealtimeMasuk) {
+
+      const list = await loadFreshEntriesForToday(iso);
+      const existing = list.find((e) => e && e.date === iso);
+      const existingStatus = existing ? (existing.status ?? 'masuk') : null;
+      if (existing && existingStatus !== 'masuk') {
+        if ((await getStoredUser())?.sub === user.sub) {
           await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
         }
-        return { status: 'inside' as GeoCheckStatus, updated: false };
+        return { status: 'idle', updated: false, entries: list };
+      }
+      if (existing && Boolean(existing.jamRealtimeMasuk)) {
+        if ((await getStoredUser())?.sub === user.sub) {
+          await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
+        }
+        return { status: 'inside', updated: false, entries: list };
       }
 
-      const cfg = geofenceOverride ?? (await fetchGeofenceSettings());
-      if (!cfg) {
-        return { status: 'idle' as GeoCheckStatus, updated: false };
+      // Bersihkan flag tanggal usang jika entri hari ini ternyata belum ada
+      if ((await getStoredUser())?.sub === user.sub) {
+        await AsyncStorage.removeItem(GEOFENCE_DONE_DATE_KEY).catch(() => {});
       }
 
-      const loc = await getLocationPositionSafe();
+      const zones: GeofenceZone[] = Array.isArray(geofenceOverride)
+        ? geofenceOverride
+        : geofenceOverride && Number.isFinite(geofenceOverride.lat) && Number.isFinite(geofenceOverride.lng)
+          ? [
+              {
+                id: geofenceOverride.id || 'loc_1',
+                name: geofenceOverride.name || 'Kantor Utama',
+                lat: geofenceOverride.lat,
+                lng: geofenceOverride.lng,
+                radius: geofenceOverride.radius,
+              },
+            ]
+          : await fetchGeofenceList();
+      if (!zones.length) {
+        return { status: 'idle', updated: false };
+      }
+
+      const loc = await getLocationPositionSafe(interactive);
       if (!loc.ok) {
-        return { status: loc.reason as GeoCheckStatus, updated: false };
+        return { status: loc.reason, updated: false, radius: zones[0].radius, locationName: zones[0].name };
       }
 
-      const dist = distanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng);
-      const inside = dist <= cfg.radius;
-      if (!inside) {
-        return { status: 'outside' as GeoCheckStatus, updated: false };
+      const match = findBestGeofenceMatch(loc.latitude, loc.longitude, zones, loc.accuracy);
+      if (!match.inside || !match.matchedZone) {
+        return {
+          status: 'outside',
+          updated: false,
+          distanceMeters: match.nearestDistanceMeters,
+          radius: match.nearestZone?.radius,
+          locationName: match.nearestZone?.name,
+        };
       }
 
       const result = await recordPresenceOnceToday(false);
       return {
-        status: 'inside' as GeoCheckStatus,
+        status: 'inside',
         updated: result.updated,
+        distanceMeters: match.distanceMeters,
+        radius: match.matchedZone.radius,
+        locationName: match.matchedZone.name,
         entries: result.entries,
         rev: result.rev,
       };
     } catch {
-      return { status: 'error' as GeoCheckStatus, updated: false };
+      return { status: 'error', updated: false };
     } finally {
-      inFlightCheck = null;
+      if (inFlightCheck === currentRun) {
+        inFlightCheck = null;
+      }
     }
   })();
 
-  return inFlightCheck;
+  inFlightCheck = currentRun;
+  return currentRun;
 }

@@ -20,7 +20,20 @@ const DATA_FILE = path.join(DATA_DIR, 'db.json');
 const USERS_DIR = path.join(DATA_DIR, 'users');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const ADMIN_NOTIF_STATE_FILE = path.join(DATA_DIR, 'admin-notifications-state.json');
+const ADMIN_SECURITY_ALERTS_FILE = path.join(DATA_DIR, 'admin-security-alerts.json');
+const SECURITY_CAPTURES_DIR = path.join(DATA_DIR, 'security-captures');
 const SECRET_FILE = path.join(DATA_DIR, '.session-secret');
+const FACE_PENDING_TTL_MS = 15 * 60 * 1000; // Token sementara verifikasi wajah (15 menit)
+const MAX_BODY_FACE_BYTES = 8 * 1024 * 1024; // Maks 8 MB (hingga 2 frame selfie live)
+
+let _faceEngine = null;
+function getFaceEngine() {
+  if (!_faceEngine) {
+    _faceEngine = require('./face-verify');
+  }
+  return _faceEngine;
+}
 const CERT_DIR = path.join(__dirname, 'certs');
 const CERT_FILE = path.join(CERT_DIR, 'cert.pem');
 const KEY_FILE = path.join(CERT_DIR, 'key.pem');
@@ -173,14 +186,82 @@ function sanitizeText(val, maxLen = 500) {
     .slice(0, maxLen);
 }
 
-// Rate limiter per IP untuk endpoint sensitif (login, register, ganti password)
+// ===== PROTEKSI LAYER-7 ANTI-DDOS, RATE LIMITING & AUTO-BAN SEMENTARA =====
+const RATE_BUCKET_MAX_SIZE = 10000;
+const VIOLATION_MAX_SIZE = 5000;
+const BLOCKED_IP_MAX_SIZE = 5000;
+const VIOLATION_WINDOW_MS = 60 * 1000;
+const VIOLATION_BAN_THRESHOLD = 15; // 15 pelanggaran rate-limit/menit -> ban otomatis 10 menit
+const TEMP_BAN_DURATION_MS = 10 * 60 * 1000;
+const MAX_CONCURRENT_APK_DOWNLOADS = 4;
+const MAX_URL_LENGTH = 2048;
+
 const rateBuckets = new Map();
-function checkRateLimit(req, bucketName, maxReq = 15, windowMs = 15 * 60 * 1000) {
-  const forwarded = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || '')
-    .split(',')[0]
-    .trim();
-  const ip = forwarded || (req.socket && req.socket.remoteAddress) || 'unknown';
-  const key = `${bucketName}:${ip}`;
+const violationBuckets = new Map();
+const blockedIps = new Map();
+let activeApkDownloads = 0;
+
+function isLoopbackAddress(addr) {
+  const ip = String(addr || '').trim();
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+function getClientIp(req) {
+  const remote = (req && req.socket && req.socket.remoteAddress) || 'unknown';
+  // Hanya percaya header proxy Cloudflare/XFF bila koneksi masuk dari cloudflared lokal (loopback)
+  if (isLoopbackAddress(remote) && req && req.headers) {
+    const cfIp = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (cfIp) return cfIp.slice(0, 64);
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (xff) return xff.slice(0, 64);
+  }
+  return String(remote).slice(0, 64);
+}
+
+function pruneMapIfNeeded(map, maxSize, now) {
+  if (map.size < maxSize) return;
+  for (const [k, v] of map.entries()) {
+    const exp = typeof v === 'number' ? v : v && v.resetAt;
+    if (exp && now > exp) map.delete(k);
+  }
+  while (map.size >= maxSize) {
+    const firstKey = map.keys().next().value;
+    if (firstKey === undefined) break;
+    map.delete(firstKey);
+  }
+}
+
+function getTempBanRemainingSec(ip) {
+  const until = blockedIps.get(ip);
+  if (!until) return 0;
+  const now = Date.now();
+  if (now >= until) {
+    blockedIps.delete(ip);
+    return 0;
+  }
+  return Math.max(1, Math.ceil((until - now) / 1000));
+}
+
+function recordRateViolation(ip) {
+  if (!ip || ip === 'unknown' || isLoopbackAddress(ip)) return;
+  const now = Date.now();
+  let v = violationBuckets.get(ip);
+  if (!v || now > v.resetAt) {
+    v = { count: 0, resetAt: now + VIOLATION_WINDOW_MS };
+  }
+  v.count += 1;
+  violationBuckets.set(ip, v);
+  pruneMapIfNeeded(violationBuckets, VIOLATION_MAX_SIZE, now);
+  if (v.count >= VIOLATION_BAN_THRESHOLD) {
+    pruneMapIfNeeded(blockedIps, BLOCKED_IP_MAX_SIZE, now);
+    blockedIps.set(ip, now + TEMP_BAN_DURATION_MS);
+    violationBuckets.delete(ip);
+  }
+}
+
+function checkRateLimit(req, bucketName, maxReq = 15, windowMs = 15 * 60 * 1000, customKey = null) {
+  const ip = getClientIp(req);
+  const key = customKey ? `${bucketName}:${customKey}` : `${bucketName}:${ip}`;
   const now = Date.now();
   let entry = rateBuckets.get(key);
   if (!entry || now > entry.resetAt) {
@@ -188,20 +269,31 @@ function checkRateLimit(req, bucketName, maxReq = 15, windowMs = 15 * 60 * 1000)
   }
   entry.count += 1;
   rateBuckets.set(key, entry);
-  // Bersihkan bucket kadaluarsa secara berkala agar memori tetap ringan
-  if (rateBuckets.size > 2000) {
-    for (const [k, v] of rateBuckets.entries()) {
-      if (now > v.resetAt) rateBuckets.delete(k);
-    }
+  pruneMapIfNeeded(rateBuckets, RATE_BUCKET_MAX_SIZE, now);
+  if (entry.count > maxReq) {
+    if (!customKey) recordRateViolation(ip);
+    return false;
   }
-  return entry.count <= maxReq;
+  return true;
+}
+
+function getRateLimitRetryAfterSec(req, bucketName, fallbackSec = 60, customKey = null) {
+  const ip = getClientIp(req);
+  const key = customKey ? `${bucketName}:${customKey}` : `${bucketName}:${ip}`;
+  const entry = rateBuckets.get(key);
+  if (!entry) return fallbackSec;
+  return Math.max(1, Math.ceil((entry.resetAt - Date.now()) / 1000));
 }
 
 function isHttpsRequest(req) {
   if (!req) return false;
   if (req.socket && req.socket.encrypted) return true;
   const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  return proto === 'https';
+  if (proto === 'https') return true;
+  const cfVisitor = String(req.headers['cf-visitor'] || '').toLowerCase();
+  if (cfVisitor.includes('"https"')) return true;
+  const host = String(req.headers.host || '').split(':')[0].trim().toLowerCase();
+  return host === 'pkljaya.my.id' || host === 'www.pkljaya.my.id';
 }
 
 function getCorsHeaders(req) {
@@ -229,6 +321,7 @@ function getSecurityHeaders(req) {
       "script-src 'self' 'unsafe-inline' https://accounts.google.com https://apis.google.com",
       "style-src 'self' 'unsafe-inline' https://accounts.google.com",
       "img-src 'self' data: blob: https://lh3.googleusercontent.com https://*.googleusercontent.com https://tile.openstreetmap.org https://*.tile.openstreetmap.org",
+      "media-src 'self' blob: data:",
       "frame-src 'self' https://accounts.google.com https://www.openstreetmap.org",
       "connect-src 'self' https://pkljaya.my.id https://accounts.google.com https://nominatim.openstreetmap.org https://script.google.com https://script.googleusercontent.com",
       "font-src 'self' data:",
@@ -308,6 +401,33 @@ function makeSessionToken(sub) {
   return `${payload}.${signValue(payload)}`;
 }
 
+// Token sementara khusus tahap verifikasi wajah (TTL 15 menit) — ditolak di semua endpoint data/absensi!
+function makeFacePendingToken(sub) {
+  const exp = Date.now() + FACE_PENDING_TTL_MS;
+  const payload = Buffer.from(`face_pending:${sub}|${exp}`).toString('base64url');
+  return `${payload}.${signValue(payload)}`;
+}
+
+function verifyFacePendingToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const dot = token.lastIndexOf('.');
+  const b64 = token.slice(0, dot);
+  const mac = token.slice(dot + 1);
+  if (!b64 || !mac || !safeEqualString(signValue(b64), mac)) return null;
+  try {
+    const decoded = Buffer.from(b64, 'base64url').toString('utf8');
+    const [rawKey, expStr] = decoded.split('|');
+    const exp = Number(expStr);
+    if (!rawKey || !rawKey.startsWith('face_pending:') || !Number.isFinite(exp) || Date.now() >= exp) {
+      return null;
+    }
+    const sub = sanitizeSub(rawKey.slice('face_pending:'.length));
+    return sub || null;
+  } catch {
+    return null;
+  }
+}
+
 function verifySessionToken(token) {
   if (!token || typeof token !== 'string' || !token.includes('.')) return null;
   const dot = token.lastIndexOf('.');
@@ -321,7 +441,8 @@ function verifySessionToken(token) {
       const decoded = Buffer.from(b64, 'base64url').toString('utf8');
       const [sub, expStr] = decoded.split('|');
       const exp = Number(expStr);
-      if (sub && Number.isFinite(exp) && Date.now() < exp) {
+      // Tolak token sementara verifikasi wajah agar tidak bisa dipakai mengakses data sebelum wajah cocok!
+      if (sub && !sub.startsWith('face_pending:') && Number.isFinite(exp) && Date.now() < exp) {
         return sanitizeSub(sub);
       }
       return null;
@@ -374,6 +495,235 @@ function saveSettings(settings) {
   fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, SETTINGS_FILE);
   safeChmod(SETTINGS_FILE, 0o600);
+}
+
+// ===== NOTIFIKASI KETERLAMBATAN SISWA (> 08:00 WIB) UNTUK ADMIN =====
+const DEFAULT_LATE_CUTOFF = '08:00';
+
+function parseHHMMToMinutes(raw) {
+  const m = String(raw || '').trim().match(/^(\d{1,2})[:.](\d{2})$/);
+  if (!m) return null;
+  const h = parseInt(m[1], 10);
+  const min = parseInt(m[2], 10);
+  if (!Number.isFinite(h) || !Number.isFinite(min) || h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return h * 60 + min;
+}
+
+function getTodayWibISO() {
+  const nowWib = new Date(Date.now() + 7 * 60 * 60 * 1000);
+  return nowWib.toISOString().slice(0, 10);
+}
+
+function getCurrentWibHHMM() {
+  const nowWib = new Date(Date.now() + 7 * 60 * 60 * 1000);
+  const hh = String(nowWib.getUTCHours()).padStart(2, '0');
+  const mm = String(nowWib.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function getWibDayOfWeek(iso) {
+  const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return -1;
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
+}
+
+function isWeekendWibISO(iso) {
+  const d = getWibDayOfWeek(iso);
+  return d === 0 || d === 6;
+}
+
+function getStaticTimesForDateServer(iso) {
+  const d = getWibDayOfWeek(iso);
+  // Senin-Kamis keluar 16:30, Jum'at keluar 15:30 (konsisten dengan geofence.ts & LaporanExcelScreen.tsx)
+  return { masuk: '07:30', keluar: d === 5 ? '15:30' : '16:30' };
+}
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const toRad = (v) => (v * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isWithinGeofenceServer(distanceMeters, radiusMeters, accuracyMeters) {
+  // Rumus identik dengan klien (src/lib/geofence.ts) agar status dalam/luar zona selalu konsisten
+  const tolerance =
+    Number.isFinite(accuracyMeters) && accuracyMeters > 0
+      ? Math.min(30, Math.round(accuracyMeters * 0.5))
+      : 0;
+  return distanceMeters <= radiusMeters + tolerance;
+}
+
+function normalizeGeofenceList(rawList, legacySingle) {
+  const src = Array.isArray(rawList) && rawList.length > 0
+    ? rawList
+    : legacySingle && typeof legacySingle === 'object'
+      ? [legacySingle]
+      : [];
+  const out = [];
+  const seenIds = new Set();
+  for (let i = 0; i < src.length && out.length < 20; i++) {
+    const g = src[i];
+    if (!g || typeof g !== 'object') continue;
+    const lat = Number(g.lat);
+    const lng = Number(g.lng);
+    const radiusRaw = Number(g.radius);
+    if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) continue;
+    let id = sanitizeText(g.id || '', 48).replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!id || seenIds.has(id)) id = `loc_${out.length + 1}`;
+    seenIds.add(id);
+    const name = sanitizeText(g.name || '', 60) || (out.length === 0 ? 'Kantor Utama' : `Lokasi ${out.length + 1}`);
+    const radius = Math.min(5000, Math.max(10, Number.isFinite(radiusRaw) && radiusRaw > 0 ? Math.round(radiusRaw) : 150));
+    out.push({ id, name, lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)), radius });
+  }
+  return out;
+}
+
+function getConfiguredGeofences(settings) {
+  if (!settings || typeof settings !== 'object') return [];
+  return normalizeGeofenceList(settings.geofences, settings.geofence);
+}
+
+function findMatchingGeofenceServer(userLat, userLng, userAcc, zones) {
+  if (!Array.isArray(zones) || zones.length === 0) return { inside: false, matchedZone: null, nearestZone: null, distanceMeters: null };
+  let bestMatched = null;
+  let bestMatchedDist = Infinity;
+  let nearestZone = null;
+  let nearestDist = Infinity;
+  for (const z of zones) {
+    const dist = Math.round(haversineMeters(userLat, userLng, z.lat, z.lng));
+    if (dist < nearestDist) {
+      nearestDist = dist;
+      nearestZone = z;
+    }
+    if (isWithinGeofenceServer(dist, z.radius, userAcc) && dist < bestMatchedDist) {
+      bestMatchedDist = dist;
+      bestMatched = z;
+    }
+  }
+  if (bestMatched) {
+    return {
+      inside: true,
+      matchedZone: bestMatched,
+      distanceMeters: bestMatchedDist,
+      nearestZone,
+      nearestDistanceMeters: nearestDist,
+    };
+  }
+  return {
+    inside: false,
+    matchedZone: null,
+    distanceMeters: nearestDist,
+    nearestZone,
+    nearestDistanceMeters: nearestDist,
+  };
+}
+
+function loadAdminNotifState() {
+  ensureDirs();
+  try {
+    if (!fs.existsSync(ADMIN_NOTIF_STATE_FILE)) return { readIds: [] };
+    const parsed = JSON.parse(fs.readFileSync(ADMIN_NOTIF_STATE_FILE, 'utf8'));
+    return {
+      readIds: Array.isArray(parsed && parsed.readIds) ? parsed.readIds.map(String) : [],
+    };
+  } catch {
+    return { readIds: [] };
+  }
+}
+
+function saveAdminNotifState(state) {
+  ensureDirs();
+  const clean = {
+    readIds: Array.from(new Set(Array.isArray(state && state.readIds) ? state.readIds.map(String) : [])).slice(-2000),
+    updatedAt: new Date().toISOString(),
+  };
+  const tmp = ADMIN_NOTIF_STATE_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(clean, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, ADMIN_NOTIF_STATE_FILE);
+  safeChmod(ADMIN_NOTIF_STATE_FILE, 0o600);
+  return clean;
+}
+
+function collectLateNotifications(users) {
+  const settings = loadSettings();
+  const cutoff =
+    settings && typeof settings.lateCutoff === 'string' && parseHHMMToMinutes(settings.lateCutoff) !== null
+      ? settings.lateCutoff
+      : DEFAULT_LATE_CUTOFF;
+  const cutoffMins = parseHHMMToMinutes(cutoff);
+  const todayWib = getTodayWibISO();
+  const state = loadAdminNotifState();
+  const readSet = new Set(state.readIds);
+  const items = [];
+
+  for (const key of Object.keys(users)) {
+    if (key.startsWith('__')) continue;
+    const u = users[key];
+    if (!u || typeof u !== 'object' || u.mergedInto || u.role === 'admin') continue;
+    const sub = u.sub || key;
+    let db = null;
+    try {
+      db = loadDbFor(sub);
+    } catch {
+      continue;
+    }
+    const entries = Array.isArray(db && db.absensiEntries) ? db.absensiEntries : [];
+    const displayName =
+      (db && db.profilUser && (db.profilUser.nama || db.profilUser.name)) ||
+      (db && db.absensiProfile && db.absensiProfile.nama) ||
+      u.name ||
+      u.email ||
+      sub;
+    for (const e of entries) {
+      if (!e || typeof e !== 'object') continue;
+      const status = String(e.status || 'masuk').toLowerCase();
+      if (status !== 'masuk') continue;
+      const jamRealtime = String(e.jamRealtimeMasuk || '').trim();
+      const arrivalMins = parseHHMMToMinutes(jamRealtime);
+      // Lewat dari 08:00 -> mulai 08:01 ke atas dianggap telat
+      if (arrivalMins === null || arrivalMins <= cutoffMins) continue;
+      const date = String(e.date || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      const id = `late:${sub}:${date}`;
+      items.push({
+        id,
+        sub,
+        userName: String(displayName),
+        userEmail: u.email || null,
+        date,
+        jamRealtimeMasuk: jamRealtime,
+        cutoff,
+        lateMinutes: arrivalMins - cutoffMins,
+        kegiatan: String(e.kegiatan || ''),
+        keterangan: String(e.keterangan || ''),
+        isToday: date === todayWib,
+        read: readSet.has(id),
+      });
+    }
+  }
+
+  items.sort((a, b) => {
+    const cmpDate = b.date.localeCompare(a.date);
+    if (cmpDate !== 0) return cmpDate;
+    return b.jamRealtimeMasuk.localeCompare(a.jamRealtimeMasuk);
+  });
+
+  const unreadCount = items.filter((i) => !i.read).length;
+  const todayLateCount = items.filter((i) => i.isToday).length;
+  const todayUnreadCount = items.filter((i) => i.isToday && !i.read).length;
+  return {
+    cutoff,
+    today: todayWib,
+    unreadCount,
+    todayLateCount,
+    todayUnreadCount,
+    notifications: items.slice(0, 200),
+  };
 }
 
 function resolveCanonicalSub(users, rawSub) {
@@ -580,7 +930,9 @@ function mergeUserDbInto(sourceSub, targetSub) {
     .filter((id) => !activeRepIds.has(id))
     .map((x) => (Number.isFinite(Number(x)) ? Number(x) : x));
 
-  const mergedAbsensi = mergeAbsensiEntriesSafe(olderDb.absensiEntries, newerDb.absensiEntries, []);
+  const mergedAbsensi = mergeAbsensiEntriesSafe(olderDb.absensiEntries, newerDb.absensiEntries, [], {
+    trustVerification: true,
+  });
   const mergedProfilUser = mergeProfileSafe(olderDb.profilUser, newerDb.profilUser);
   const mergedAbsensiProfile = mergeProfileSafe(olderDb.absensiProfile, newerDb.absensiProfile);
 
@@ -628,6 +980,19 @@ function mergeUserDbInto(sourceSub, targetSub) {
     profilUser: mergedProfilUser,
   };
   saveDbFor(targetSub, mergedDb);
+  // Bawa juga profil wajah terdaftar jika akun target belum mendaftar wajah
+  try {
+    if (!hasFaceEnrolled(targetSub) && hasFaceEnrolled(sourceSub)) {
+      const srcFace = loadFaceProfile(sourceSub);
+      if (srcFace) {
+        saveFaceProfile(targetSub, {
+          ...srcFace,
+          refPhotoPath: rewriteUploadSubPrefix(srcFace.refPhotoPath, sourceSub, targetSub),
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+  } catch {}
   return true;
 }
 
@@ -713,6 +1078,198 @@ function userDir(sub) {
 
 function userDbFile(sub) {
   return path.join(userDir(sub), 'db.json');
+}
+
+function userFaceFile(sub) {
+  return path.join(userDir(sub), 'face-profile.json');
+}
+
+function loadFaceProfile(sub) {
+  if (!sub) return null;
+  const f = userFaceFile(sub);
+  try {
+    if (!fs.existsSync(f)) return null;
+    const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (!parsed || !Array.isArray(parsed.descriptors) || parsed.descriptors.length === 0) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveFaceProfile(sub, profile) {
+  ensureUserDirs(sub);
+  const f = userFaceFile(sub);
+  const tmp = f + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(profile, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, f);
+  safeChmod(f, 0o600);
+}
+
+function deleteFaceProfile(sub) {
+  if (!sub) return false;
+  const f = userFaceFile(sub);
+  try {
+    const existing = loadFaceProfile(sub);
+    if (existing && typeof existing.refPhotoPath === 'string' && existing.refPhotoPath.startsWith('/uploads/')) {
+      const filename = path.basename(existing.refPhotoPath);
+      const base = path.resolve(userUploadsDir(sub));
+      const photoFile = path.resolve(base, filename);
+      if (photoFile.startsWith(base + path.sep) && fs.existsSync(photoFile)) {
+        fs.unlinkSync(photoFile);
+      }
+    }
+    if (fs.existsSync(f)) {
+      fs.unlinkSync(f);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function hasFaceEnrolled(sub) {
+  return !!loadFaceProfile(sub);
+}
+
+function decodeBase64ImageToBuffer(dataUriOrBase64) {
+  let b64 = String(dataUriOrBase64 || '').trim();
+  if (!b64) throw new Error('Foto wajah wajib diambil lewat kamera.');
+  if (b64.startsWith('data:')) {
+    const commaIdx = b64.indexOf(',');
+    if (commaIdx === -1) throw new Error('Format data URI foto tidak valid.');
+    b64 = b64.slice(commaIdx + 1);
+  }
+  if (b64.length > Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 1024) {
+    throw new Error('Ukuran foto melebihi batas maksimal 5 MB.');
+  }
+  const buf = Buffer.from(b64, 'base64');
+  const ext = scanImageBuffer(buf);
+  return { buf, ext };
+}
+
+function saveSecurityCapture(buf, ext, prefix = 'mismatch') {
+  try {
+    ensureDirs();
+    if (!fs.existsSync(SECURITY_CAPTURES_DIR)) {
+      fs.mkdirSync(SECURITY_CAPTURES_DIR, { recursive: true, mode: 0o700 });
+    }
+    const safePrefix = String(prefix).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'capture';
+    const filename = `${safePrefix}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.${ext}`;
+    const target = path.join(SECURITY_CAPTURES_DIR, filename);
+    fs.writeFileSync(target, buf, { mode: 0o600 });
+    // Pertahankan maksimal 60 foto tangkapan keamanan terbaru
+    const files = fs.readdirSync(SECURITY_CAPTURES_DIR).sort();
+    while (files.length > 60) {
+      const oldest = files.shift();
+      if (oldest) fs.rmSync(path.join(SECURITY_CAPTURES_DIR, oldest), { force: true });
+    }
+    return `/security-captures/${filename}`;
+  } catch {
+    return null;
+  }
+}
+
+function loadSecurityAlerts() {
+  ensureDirs();
+  try {
+    if (!fs.existsSync(ADMIN_SECURITY_ALERTS_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(ADMIN_SECURITY_ALERTS_FILE, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSecurityAlerts(list) {
+  ensureDirs();
+  const trimmed = (Array.isArray(list) ? list : []).slice(0, 150);
+  const tmp = ADMIN_SECURITY_ALERTS_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(trimmed, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, ADMIN_SECURITY_ALERTS_FILE);
+  safeChmod(ADMIN_SECURITY_ALERTS_FILE, 0o600);
+  return trimmed;
+}
+
+function appendSecurityAlert(alert) {
+  const list = loadSecurityAlerts();
+  const entry = {
+    id: `sec_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    createdAt: new Date().toISOString(),
+    date: getTodayWibISO(),
+    read: false,
+    ...alert,
+  };
+  list.unshift(entry);
+  saveSecurityAlerts(list);
+  return entry;
+}
+
+function findDuplicateFaceOwner(users, excludeSub, candidateDescriptor) {
+  const engine = getFaceEngine();
+  let bestMatch = null;
+  for (const key of Object.keys(users)) {
+    if (key === excludeSub || key.startsWith('__')) continue;
+    const u = users[key];
+    if (!u || typeof u !== 'object' || u.mergedInto || u.role === 'admin') continue;
+    const otherSub = u.sub || key;
+    if (otherSub === excludeSub) continue;
+    const prof = loadFaceProfile(otherSub);
+    if (!prof || !Array.isArray(prof.descriptors)) continue;
+    const cmp = engine.compareDescriptorToProfile(
+      candidateDescriptor,
+      prof.descriptors,
+      engine.DUPLICATE_FACE_THRESHOLD
+    );
+    if (cmp.matched && (!bestMatch || cmp.distance < bestMatch.distance)) {
+      bestMatch = {
+        sub: otherSub,
+        name: u.name || u.email || otherSub,
+        email: u.email || null,
+        distance: cmp.distance,
+        similarity: cmp.similarity,
+      };
+    }
+  }
+  return bestMatch;
+}
+
+function getUserFacePhotoUrl(req, sub) {
+  const fp = loadFaceProfile(sub);
+  if (!fp || !fp.refPhotoPath) return null;
+  return req ? resolveImageUrlForClient(req, fp.refPhotoPath) : fp.refPhotoPath;
+}
+
+function buildAuthResponsePayload(sub, userObj, req) {
+  const role = userObj.role || 'user';
+  const facePhotoUrl = getUserFacePhotoUrl(req, sub);
+  const publicUser = {
+    sub,
+    name: userObj.name || '',
+    email: userObj.email || null,
+    picture: userObj.picture || null,
+    facePhotoUrl,
+    username: userObj.username || null,
+    role,
+  };
+  // Admin dan peserta yang SUDAH mendaftarkan wajah langsung masuk tanpa scan wajah ulang saat buka/login.
+  // Pendaftaran wajah hanya wajib 1x saat pembuatan akun / pertama kali; selanjutnya verifikasi wajah
+  // dilakukan untuk mengesahkan absensi saat berada di lokasi kantor (geofence).
+  if (role === 'admin' || hasFaceEnrolled(sub)) {
+    return {
+      ok: true,
+      requiresFaceVerification: false,
+      faceEnrolled: role === 'admin' ? true : true,
+      token: makeSessionToken(sub),
+      user: publicUser,
+    };
+  }
+  return {
+    ok: true,
+    requiresFaceVerification: true,
+    faceMode: 'enroll',
+    pendingToken: makeFacePendingToken(sub),
+    user: publicUser,
+  };
 }
 
 function userUploadsDir(sub) {
@@ -939,7 +1496,40 @@ function saveDbFor(sub, db) {
   safeChmod(dbFile, 0o600);
 }
 
-function mergeAbsensiEntriesSafe(existingList, incomingList, deletedIds) {
+function stripClientFaceVerificationFields(entry) {
+  if (!entry || typeof entry !== 'object') return entry;
+  const copy = { ...entry };
+  delete copy.faceVerified;
+  delete copy.faceVerifiedAt;
+  delete copy.faceVerifiedTime;
+  delete copy.faceVerifiedSimilarity;
+  delete copy.faceVerifiedDistanceMeters;
+  delete copy.faceVerifiedLocationName;
+  delete copy.faceVerifiedLat;
+  delete copy.faceVerifiedLng;
+  return copy;
+}
+
+function pickServerFaceVerificationFields(entry) {
+  if (!entry || typeof entry !== 'object' || !entry.faceVerified) return {};
+  return {
+    faceVerified: true,
+    ...(entry.faceVerifiedAt ? { faceVerifiedAt: entry.faceVerifiedAt } : {}),
+    ...(entry.faceVerifiedTime ? { faceVerifiedTime: entry.faceVerifiedTime } : {}),
+    ...(typeof entry.faceVerifiedSimilarity === 'number'
+      ? { faceVerifiedSimilarity: entry.faceVerifiedSimilarity }
+      : {}),
+    ...(typeof entry.faceVerifiedDistanceMeters === 'number'
+      ? { faceVerifiedDistanceMeters: entry.faceVerifiedDistanceMeters }
+      : {}),
+    ...(entry.faceVerifiedLocationName ? { faceVerifiedLocationName: entry.faceVerifiedLocationName } : {}),
+    ...(typeof entry.faceVerifiedLat === 'number' ? { faceVerifiedLat: entry.faceVerifiedLat } : {}),
+    ...(typeof entry.faceVerifiedLng === 'number' ? { faceVerifiedLng: entry.faceVerifiedLng } : {}),
+  };
+}
+
+function mergeAbsensiEntriesSafe(existingList, incomingList, deletedIds, options = {}) {
+  const trustVerification = !!options.trustVerification;
   const delSet = new Set(Array.isArray(deletedIds) ? deletedIds.map((x) => String(x)) : []);
   const byKey = new Map();
   for (const e of Array.isArray(existingList) ? existingList : []) {
@@ -948,27 +1538,33 @@ function mergeAbsensiEntriesSafe(existingList, incomingList, deletedIds) {
     const key = e.date ? `d:${String(e.date)}` : `id:${String(e.id || '')}`;
     if (key) byKey.set(key, e);
   }
-  for (const inc of Array.isArray(incomingList) ? incomingList : []) {
-    if (!inc || typeof inc !== 'object') continue;
-    if (inc.id && delSet.has(String(inc.id))) continue;
-    const key = inc.date ? `d:${String(inc.date)}` : `id:${String(inc.id || '')}`;
+  for (const rawInc of Array.isArray(incomingList) ? incomingList : []) {
+    if (!rawInc || typeof rawInc !== 'object') continue;
+    if (rawInc.id && delSet.has(String(rawInc.id))) continue;
+    const key = rawInc.date ? `d:${String(rawInc.date)}` : `id:${String(rawInc.id || '')}`;
     if (!key) continue;
+    const inc = trustVerification ? rawInc : stripClientFaceVerificationFields(rawInc);
     const prev = byKey.get(key);
     if (!prev) {
       byKey.set(key, inc);
     } else {
       const incStatus = inc.status || 'masuk';
       const prevStatus = prev.status || 'masuk';
-      // Jika keduanya 'masuk', jangan sampai ping geofence kosong menimpa kegiatan/jam realtime yang sudah terisi
+      const serverFaceMeta = trustVerification ? {} : pickServerFaceVerificationFields(prev);
+      // Jika keduanya 'masuk', pertahankan jam kedatangan pertama (prev.jamRealtimeMasuk) & status verifikasi wajah server
       if (incStatus === 'masuk' && prevStatus === 'masuk') {
         byKey.set(key, {
           ...prev,
           ...inc,
-          jamRealtimeMasuk: inc.jamRealtimeMasuk || prev.jamRealtimeMasuk || '',
+          jamRealtimeMasuk: prev.jamRealtimeMasuk || inc.jamRealtimeMasuk || '',
           kegiatan: (inc.kegiatan && String(inc.kegiatan).trim()) ? inc.kegiatan : (prev.kegiatan || ''),
           keterangan: (inc.keterangan && String(inc.keterangan).trim()) ? inc.keterangan : (prev.keterangan || ''),
+          ...serverFaceMeta,
         });
+      } else if (incStatus === 'masuk') {
+        byKey.set(key, { ...inc, ...serverFaceMeta });
       } else {
+        // Status berubah menjadi non-masuk (sakit/izin/alpha/libur/sekolah) -> jangan bawa lencana faceVerified
         byKey.set(key, inc);
       }
     }
@@ -978,12 +1574,14 @@ function mergeAbsensiEntriesSafe(existingList, incomingList, deletedIds) {
     .slice(0, 1000);
 }
 
+const CLEARABLE_PROFILE_FIELDS = new Set(['tanggalMasuk']);
+
 function mergeProfileSafe(existingProf, incomingProf) {
   const base = existingProf && typeof existingProf === 'object' ? { ...existingProf } : {};
   if (!incomingProf || typeof incomingProf !== 'object') return base;
   for (const [k, v] of Object.entries(incomingProf)) {
     if (typeof v === 'string') {
-      if (v.trim() !== '') base[k] = v;
+      if (v.trim() !== '' || CLEARABLE_PROFILE_FIELDS.has(k)) base[k] = v;
     } else if (v !== null && v !== undefined) {
       base[k] = v;
     }
@@ -1033,12 +1631,14 @@ function mergeState(current, incoming) {
   };
 }
 
-function sendJson(req, res, status, payload) {
+function sendJson(req, res, status, payload, extraHeaders = null) {
+  if (!res || res.writableEnded || res.headersSent) return;
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     ...getCorsHeaders(req),
     ...getSecurityHeaders(req),
+    ...(extraHeaders || {}),
   });
   res.end(JSON.stringify(payload));
 }
@@ -1047,36 +1647,57 @@ function readJsonBody(req, callback, maxBytes = MAX_BODY_SYNC_BYTES) {
   const chunks = [];
   let size = 0;
   let aborted = false;
+  const safeInvoke = (err, data) => {
+    try {
+      Promise.resolve(callback(err, data)).catch(() => {});
+    } catch {}
+  };
+  // Timeout 15 detik anti Slow-POST (R.U.D.Y.) agar socket tidak ditahan penyerang
+  const bodyTimer = setTimeout(() => {
+    if (aborted) return;
+    aborted = true;
+    safeInvoke(new Error('BODY_TIMEOUT'));
+    req.destroy();
+  }, 15000);
+  const clearTimer = () => clearTimeout(bodyTimer);
+
   req.on('data', (c) => {
     if (aborted) return;
     size += c.length;
     if (size > maxBytes) {
       aborted = true;
-      callback(new Error('PAYLOAD_TOO_LARGE'));
+      clearTimer();
+      safeInvoke(new Error('PAYLOAD_TOO_LARGE'));
       req.destroy();
       return;
     }
     chunks.push(c);
   });
   req.on('end', () => {
+    clearTimer();
     if (aborted) return;
     try {
       const raw = Buffer.concat(chunks).toString('utf8');
       const parsed = raw ? JSON.parse(raw) : {};
       const body = stripDangerousKeys(parsed);
-      callback(null, body);
+      safeInvoke(null, body);
     } catch {
-      callback(new Error('INVALID_JSON'));
+      safeInvoke(new Error('INVALID_JSON'));
     }
   });
+  req.on('close', clearTimer);
   req.on('error', () => {
-    if (!aborted) callback(new Error('READ_ERROR'));
+    clearTimer();
+    if (!aborted) {
+      aborted = true;
+      safeInvoke(new Error('READ_ERROR'));
+    }
   });
 }
 
 function resolveImageUrlForClient(req, imgPath) {
   if (!imgPath || typeof imgPath !== 'string') return imgPath;
-  if (imgPath.startsWith('/uploads/')) {
+  if (imgPath.startsWith('/uploads/') || imgPath.startsWith('/security-captures/')) {
     const proto = isHttpsRequest(req) ? 'https' : 'http';
     const host = req.headers.host || `localhost:${PORT}`;
     return `${proto}://${host}${imgPath}`;
@@ -1308,6 +1929,34 @@ function serveStaticFile(req, res, filePath, allowedExts = null) {
 
 const requestHandler = (req, res) => {
   try {
+    // 1. Tolak cepat URL kelewat panjang & IP yang sedang terkena auto-ban sementara (hemat CPU)
+    if (!req.url || req.url.length > MAX_URL_LENGTH) {
+      return sendJson(req, res, 414, { error: 'URL terlalu panjang' });
+    }
+    const clientIp = getClientIp(req);
+    const banSec = getTempBanRemainingSec(clientIp);
+    if (banSec > 0) {
+      return sendJson(
+        req,
+        res,
+        429,
+        { error: 'Terlalu banyak permintaan mencurigakan. Akses dibatasi sementara.' },
+        { 'Retry-After': String(banSec) }
+      );
+    }
+
+    // 2. Global Layer-7 Rate Limit per IP (300 req/menit — longgar untuk Wi-Fi kantor, menahan HTTP flood)
+    if (!checkRateLimit(req, 'global', 300, 60 * 1000)) {
+      const retry = getRateLimitRetryAfterSec(req, 'global', 60);
+      return sendJson(
+        req,
+        res,
+        429,
+        { error: 'Terlalu banyak permintaan dari jaringan Anda. Coba lagi sebentar lagi.' },
+        { 'Retry-After': String(retry) }
+      );
+    }
+
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         ...getCorsHeaders(req),
@@ -1387,17 +2036,7 @@ const requestHandler = (req, res) => {
           unifyAccountsForGoogle(users, sub, verifiedEmail);
           saveUsers(users);
           migrateLegacyDataIfNeeded(sub);
-          return sendJson(req, res, 200, {
-            ok: true,
-            token: makeSessionToken(sub),
-            user: {
-              sub,
-              name: users[sub].name,
-              email: users[sub].email,
-              picture: users[sub].picture,
-              role: users[sub].role || 'user',
-            },
-          });
+          return sendJson(req, res, 200, buildAuthResponsePayload(sub, users[sub], req));
         } catch {
           return sendJson(req, res, 401, { error: 'Verifikasi Google gagal. Silakan coba lagi.' });
         }
@@ -1443,11 +2082,7 @@ const requestHandler = (req, res) => {
         };
         saveUsers(users);
         ensureUserDirs(sub);
-        return sendJson(req, res, 200, {
-          ok: true,
-          token: makeSessionToken(sub),
-          user: { sub, name, email, picture: null, role: 'user' },
-        });
+        return sendJson(req, res, 200, buildAuthResponsePayload(sub, users[sub], req));
       }, MAX_BODY_AUTH_BYTES);
     }
 
@@ -1475,19 +2110,818 @@ const requestHandler = (req, res) => {
         users[found.key] = found.user;
         saveUsers(users);
         ensureUserDirs(sub);
-        return sendJson(req, res, 200, {
-          ok: true,
-          token: makeSessionToken(sub),
-          user: {
-            sub,
-            name: found.user.name,
-            email: found.user.email,
-            picture: found.user.picture || null,
-            username: found.user.username || null,
-            role: found.user.role || 'user',
-          },
-        });
+        return sendJson(req, res, 200, buildAuthResponsePayload(sub, found.user, req));
       }, MAX_BODY_AUTH_BYTES);
+    }
+
+    // 0c2. Pendaftaran Wajah Pertama Kali (Anti-Titip Absen & Anti-Akun Ganda)
+    if (req.method === 'POST' && pathname === '/auth/face/enroll') {
+      if (!checkRateLimit(req, 'face_enroll', 10, 10 * 60 * 1000)) {
+        const retry = getRateLimitRetryAfterSec(req, 'face_enroll', 60);
+        return sendJson(
+          req,
+          res,
+          429,
+          { error: 'Terlalu banyak percobaan pendaftaran wajah. Tunggu beberapa menit lagi.' },
+          { 'Retry-After': String(retry) }
+        );
+      }
+      const pendingSubRaw = verifyFacePendingToken(req.headers['x-auth-token']);
+      const users = loadUsers();
+      const pendingSub = pendingSubRaw ? resolveCanonicalSub(users, pendingSubRaw) : null;
+      const pendingUser = pendingSub && users[pendingSub] ? users[pendingSub] : null;
+      if (!pendingSub || !pendingUser) {
+        return sendJson(req, res, 401, { error: 'Sesi verifikasi wajah kedaluwarsa. Silakan login ulang.' });
+      }
+      if (hasFaceEnrolled(pendingSub)) {
+        return sendJson(req, res, 409, {
+          error: 'Wajah untuk akun ini sudah terdaftar. Silakan gunakan verifikasi wajah.',
+        });
+      }
+      return readJsonBody(req, async (err, body) => {
+        if (err || !body || typeof body.imageBase64 !== 'string') {
+          return sendJson(req, res, 400, { error: 'Foto wajah dari kamera wajib dikirim.' });
+        }
+        try {
+          const primary = decodeBase64ImageToBuffer(body.imageBase64);
+          const engine = getFaceEngine();
+          const extracted = await engine.extractSingleFaceDescriptor(primary.buf);
+          if (!extracted.ok) {
+            return sendJson(req, res, 400, { error: extracted.error, code: extracted.code });
+          }
+
+          const descriptorsToSave = [extracted.descriptor];
+
+          // Kumpulkan frame tambahan (livenessBase64 / samples[]) agar pendaftaran Face ID
+          // langsung menyimpan hingga 3 sudut/variasi wajah seperti Face ID HP
+          const extraFrames = [];
+          if (typeof body.livenessBase64 === 'string' && body.livenessBase64.trim()) {
+            extraFrames.push(body.livenessBase64);
+          }
+          if (Array.isArray(body.samples)) {
+            for (const s of body.samples) {
+              if (typeof s === 'string' && s.trim() && extraFrames.length < 3) {
+                extraFrames.push(s);
+              }
+            }
+          }
+
+          if (extraFrames.length > 0) {
+            const lastBuf = decodeBase64ImageToBuffer(extraFrames[extraFrames.length - 1]).buf;
+            const diffCheck = await engine.checkFramesNotIdentical(primary.buf, lastBuf);
+            if (!diffCheck.ok) {
+              return sendJson(req, res, 400, {
+                error: 'Kamera terdeteksi diam/beku. Gerakkan sedikit kepala atau kedipkan mata lalu coba lagi.',
+                code: 'STATIC_FRAME',
+              });
+            }
+            for (const rawFrame of extraFrames) {
+              if (descriptorsToSave.length >= 3) break;
+              try {
+                const fBuf = decodeBase64ImageToBuffer(rawFrame).buf;
+                const extExtra = await engine.extractSingleFaceDescriptor(fBuf);
+                if (!extExtra.ok) continue;
+                const selfDist = engine.euclideanDistance(extracted.descriptor, extExtra.descriptor);
+                if (selfDist > 0.54) {
+                  return sendJson(req, res, 400, {
+                    error: 'Wajah berubah selama pemindaian. Pastikan hanya Anda di depan kamera dan tetap menghadap kamera.',
+                    code: 'LIVENESS_MISMATCH',
+                  });
+                }
+                if (selfDist >= 0.08) {
+                  descriptorsToSave.push(extExtra.descriptor);
+                }
+              } catch {}
+            }
+          }
+
+          // Anti-Kecurangan: pastikan wajah ini belum terdaftar pada akun peserta lain!
+          let dupOwner = null;
+          for (const dVec of descriptorsToSave) {
+            dupOwner = findDuplicateFaceOwner(users, pendingSub, dVec);
+            if (dupOwner) break;
+          }
+          if (dupOwner) {
+            const capturePath = saveSecurityCapture(primary.buf, primary.ext, 'dup_enroll');
+            appendSecurityAlert({
+              type: 'duplicate_face_enroll',
+              sub: pendingSub,
+              userName: pendingUser.name || pendingUser.email || pendingSub,
+              userEmail: pendingUser.email || null,
+              matchedOwnerSub: dupOwner.sub,
+              matchedOwnerName: dupOwner.name,
+              matchedOwnerEmail: dupOwner.email,
+              similarity: dupOwner.similarity,
+              distance: dupOwner.distance,
+              ip: clientIp,
+              capturePath,
+              message: `Wajah yang dicoba didaftarkan pada akun ${pendingUser.name || pendingUser.email} cocok (${dupOwner.similarity}%) dengan akun lain milik ${dupOwner.name}.`,
+            });
+            return sendJson(req, res, 403, {
+              error: `Pendaftaran ditolak! Wajah ini sudah terdaftar pada akun peserta lain (${dupOwner.name}). Setiap peserta hanya boleh memakai 1 akun miliknya sendiri.`,
+              code: 'DUPLICATE_FACE',
+            });
+          }
+
+          ensureUserDirs(pendingSub);
+          const refPhotoPath = saveBase64ToUploadFile(
+            body.imageBase64,
+            'face_ref',
+            'image/jpeg',
+            userUploadsDir(pendingSub)
+          );
+          const nowIso = new Date().toISOString();
+          saveFaceProfile(pendingSub, {
+            enrolledAt: nowIso,
+            updatedAt: nowIso,
+            lastVerifiedAt: nowIso,
+            model: 'face-api-resnet34-128d',
+            score: extracted.score,
+            anchorCount: descriptorsToSave.length,
+            descriptors: descriptorsToSave,
+            refPhotoPath,
+          });
+          pendingUser.faceEnrolledAt = nowIso;
+          pendingUser.lastLoginAt = nowIso;
+          users[pendingSub] = pendingUser;
+          saveUsers(users);
+
+          const facePhotoUrl = resolveImageUrlForClient(req, refPhotoPath);
+          return sendJson(req, res, 200, {
+            ok: true,
+            faceEnrolled: true,
+            facePhotoUrl,
+            token: makeSessionToken(pendingSub),
+            user: {
+              sub: pendingSub,
+              name: pendingUser.name,
+              email: pendingUser.email || null,
+              picture: pendingUser.picture || null,
+              facePhotoUrl,
+              username: pendingUser.username || null,
+              role: pendingUser.role || 'user',
+            },
+          });
+        } catch (e) {
+          return sendJson(req, res, 400, {
+            error: (e && e.message) || 'Gagal memproses pendaftaran wajah. Coba lagi.',
+          });
+        }
+      }, MAX_BODY_FACE_BYTES);
+    }
+
+    // 0c3. Verifikasi Wajah Saat Login (Cegah Titip Absen di HP Teman)
+    if (req.method === 'POST' && pathname === '/auth/face/verify') {
+      if (!checkRateLimit(req, 'face_verify', 24, 10 * 60 * 1000)) {
+        const retry = getRateLimitRetryAfterSec(req, 'face_verify', 60);
+        return sendJson(
+          req,
+          res,
+          429,
+          { error: 'Terlalu banyak percobaan verifikasi wajah. Tunggu beberapa menit lalu coba lagi.' },
+          { 'Retry-After': String(retry) }
+        );
+      }
+      const pendingSubRaw = verifyFacePendingToken(req.headers['x-auth-token']);
+      const users = loadUsers();
+      const pendingSub = pendingSubRaw ? resolveCanonicalSub(users, pendingSubRaw) : null;
+      const pendingUser = pendingSub && users[pendingSub] ? users[pendingSub] : null;
+      if (!pendingSub || !pendingUser) {
+        return sendJson(req, res, 401, { error: 'Sesi verifikasi wajah kedaluwarsa. Silakan login ulang.' });
+      }
+      const faceProfile = loadFaceProfile(pendingSub);
+      if (!faceProfile) {
+        return sendJson(req, res, 409, {
+          error: 'Akun ini belum mendaftarkan wajah. Silakan daftar wajah terlebih dahulu.',
+          code: 'NOT_ENROLLED',
+        });
+      }
+      return readJsonBody(req, async (err, body) => {
+        if (err || !body || typeof body.imageBase64 !== 'string') {
+          return sendJson(req, res, 400, { error: 'Foto wajah dari kamera wajib dikirim.' });
+        }
+        try {
+          const primary = decodeBase64ImageToBuffer(body.imageBase64);
+          const engine = getFaceEngine();
+          const extracted = await engine.extractSingleFaceDescriptor(primary.buf);
+          if (!extracted.ok) {
+            return sendJson(req, res, 400, { error: extracted.error, code: extracted.code });
+          }
+
+          if (typeof body.livenessBase64 === 'string' && body.livenessBase64.trim()) {
+            const second = decodeBase64ImageToBuffer(body.livenessBase64);
+            const diffCheck = await engine.checkFramesNotIdentical(primary.buf, second.buf);
+            if (!diffCheck.ok) {
+              return sendJson(req, res, 400, {
+                error: 'Kamera terdeteksi diam/beku. Gerakkan sedikit wajah atau kedipkan mata lalu coba lagi.',
+                code: 'STATIC_FRAME',
+              });
+            }
+          }
+
+          const cmp = engine.compareDescriptorToProfile(
+            extracted.descriptor,
+            faceProfile.descriptors,
+            engine.FACE_MATCH_THRESHOLD
+          );
+
+          if (!cmp.matched) {
+            if (!checkRateLimit(req, 'face_mismatch', 6, 10 * 60 * 1000)) {
+              const retry = getRateLimitRetryAfterSec(req, 'face_mismatch', 60);
+              return sendJson(
+                req,
+                res,
+                429,
+                {
+                  error: 'Terlalu banyak percobaan wajah tidak cocok. Akses diblokir sementara selama 10 menit.',
+                  code: 'FACE_MISMATCH_LOCKED',
+                },
+                { 'Retry-After': String(retry) }
+              );
+            }
+            const capturePath = saveSecurityCapture(primary.buf, primary.ext, 'mismatch');
+            appendSecurityAlert({
+              type: 'face_mismatch',
+              sub: pendingSub,
+              userName: pendingUser.name || pendingUser.email || pendingSub,
+              userEmail: pendingUser.email || null,
+              similarity: cmp.similarity,
+              distance: cmp.distance,
+              ip: clientIp,
+              capturePath,
+              message: `Percobaan login ke akun ${pendingUser.name || pendingUser.email} ditolak — wajah tidak cocok (kemiripan ${cmp.similarity}%).`,
+            });
+            return sendJson(req, res, 403, {
+              error: `Verifikasi wajah gagal! Wajah tidak cocok dengan pemilik akun (kemiripan ${cmp.similarity}%). Percobaan ini telah dicatat untuk Admin.`,
+              code: 'FACE_MISMATCH',
+              similarity: cmp.similarity,
+            });
+          }
+
+          const nowIso = new Date().toISOString();
+          const descriptors = Array.isArray(faceProfile.descriptors) ? [...faceProfile.descriptors] : [];
+          // Pembelajaran adaptif terkunci ke jangkar asli (descriptors[0]) agar anti-drift:
+          // Hanya simpan variasi baru (kacamata tipis/topi/cahaya) jika tetap dekat dengan jangkar awal (<= 0.48).
+          const anchorCount = Math.max(1, Math.min(3, Number(faceProfile.anchorCount) || 1));
+          const anchorDist = descriptors[0]
+            ? engine.euclideanDistance(extracted.descriptor, descriptors[0])
+            : cmp.distance;
+          if (cmp.distance <= 0.48 && anchorDist <= 0.48 && cmp.distance >= 0.16) {
+            if (descriptors.length < 5) {
+              descriptors.push(extracted.descriptor);
+            } else if (descriptors.length > anchorCount) {
+              descriptors.splice(anchorCount, 1);
+              descriptors.push(extracted.descriptor);
+            }
+          }
+          saveFaceProfile(pendingSub, {
+            ...faceProfile,
+            descriptors,
+            lastVerifiedAt: nowIso,
+            updatedAt: nowIso,
+          });
+          pendingUser.lastLoginAt = nowIso;
+          users[pendingSub] = pendingUser;
+          saveUsers(users);
+
+          return sendJson(req, res, 200, {
+            ok: true,
+            verified: true,
+            similarity: cmp.similarity,
+            token: makeSessionToken(pendingSub),
+            user: {
+              sub: pendingSub,
+              name: pendingUser.name,
+              email: pendingUser.email || null,
+              picture: pendingUser.picture || null,
+              facePhotoUrl: getUserFacePhotoUrl(req, pendingSub),
+              username: pendingUser.username || null,
+              role: pendingUser.role || 'user',
+            },
+          });
+        } catch (e) {
+          return sendJson(req, res, 400, {
+            error: (e && e.message) || 'Gagal memproses verifikasi wajah. Coba lagi.',
+          });
+        }
+      }, MAX_BODY_FACE_BYTES);
+    }
+
+    // 0c4. Status Face ID pengguna aktif (untuk layar Profil)
+    if (req.method === 'GET' && pathname === '/auth/face/status') {
+      if (!authSub || !currentUser) return sendJson(req, res, 401, { error: 'Silakan login terlebih dahulu' });
+      const fp = loadFaceProfile(authSub);
+      const facePhotoUrl = fp && fp.refPhotoPath ? resolveImageUrlForClient(req, fp.refPhotoPath) : null;
+      return sendJson(req, res, 200, {
+        ok: true,
+        enrolled: !!fp,
+        sampleCount: fp && Array.isArray(fp.descriptors) ? fp.descriptors.length : 0,
+        enrolledAt: fp?.enrolledAt || null,
+        lastVerifiedAt: fp?.lastVerifiedAt || null,
+        facePhotoUrl,
+      });
+    }
+
+    // 0c5. Tambah Tampilan Alternatif Face ID (mis. saat memakai kacamata, hijab, atau topi)
+    // Tetap aman: wajib sesi aktif + tetap cek bukan wajah akun lain + tetap cocok dengan pemilik asli!
+    if (req.method === 'POST' && pathname === '/auth/face/add-appearance') {
+      if (!authSub || !currentUser) return sendJson(req, res, 401, { error: 'Silakan login terlebih dahulu' });
+      if (!checkRateLimit(req, 'face_alt', 12, 10 * 60 * 1000)) {
+        return sendJson(req, res, 429, { error: 'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.' });
+      }
+      const existingProfile = loadFaceProfile(authSub);
+      if (!existingProfile || !Array.isArray(existingProfile.descriptors) || existingProfile.descriptors.length === 0) {
+        return sendJson(req, res, 409, {
+          error: 'Face ID belum terdaftar. Silakan keluar dan masuk ulang untuk mendaftarkan wajah terlebih dahulu.',
+          code: 'NOT_ENROLLED',
+        });
+      }
+      return readJsonBody(req, async (err, body) => {
+        if (err || !body || typeof body.imageBase64 !== 'string') {
+          return sendJson(req, res, 400, { error: 'Foto wajah dari kamera wajib dikirim.' });
+        }
+        try {
+          const primary = decodeBase64ImageToBuffer(body.imageBase64);
+          const engine = getFaceEngine();
+          const extracted = await engine.extractSingleFaceDescriptor(primary.buf);
+          if (!extracted.ok) {
+            return sendJson(req, res, 400, { error: extracted.error, code: extracted.code });
+          }
+
+          if (typeof body.livenessBase64 === 'string' && body.livenessBase64.trim()) {
+            const second = decodeBase64ImageToBuffer(body.livenessBase64);
+            const diffCheck = await engine.checkFramesNotIdentical(primary.buf, second.buf);
+            if (!diffCheck.ok) {
+              return sendJson(req, res, 400, {
+                error: 'Kamera terdeteksi diam/beku. Gerakkan sedikit kepala atau kedipkan mata lalu coba lagi.',
+                code: 'STATIC_FRAME',
+              });
+            }
+          }
+
+          // Anti-curang #1: Tidak boleh mendaftarkan wajah peserta lain sebagai tampilan alternatif!
+          const users = loadUsers();
+          const dupOwner = findDuplicateFaceOwner(users, authSub, extracted.descriptor);
+          if (dupOwner) {
+            const capturePath = saveSecurityCapture(primary.buf, primary.ext, 'alt_dup');
+            appendSecurityAlert({
+              type: 'duplicate_face_enroll',
+              sub: authSub,
+              userName: currentUser.name || currentUser.email || authSub,
+              userEmail: currentUser.email || null,
+              matchedOwnerSub: dupOwner.sub,
+              matchedOwnerName: dupOwner.name,
+              matchedOwnerEmail: dupOwner.email,
+              similarity: dupOwner.similarity,
+              distance: dupOwner.distance,
+              ip: clientIp,
+              capturePath,
+              message: `Akun ${currentUser.name || currentUser.email} mencoba menambah tampilan alternatif menggunakan wajah akun lain milik ${dupOwner.name}.`,
+            });
+            return sendJson(req, res, 403, {
+              error: `Ditolak! Wajah ini terdaftar pada akun lain (${dupOwner.name}).`,
+              code: 'DUPLICATE_FACE',
+            });
+          }
+
+          // Anti-curang #2 (Anchor Lock): SELALU bandingkan dengan jangkar wajah asli pendaftaran awal
+          // (bukan hasil tampilan alternatif sebelumnya) agar tidak mungkin disusupi wajah teman lewat template drift!
+          const anchorCount = Math.max(1, Math.min(3, Number(existingProfile.anchorCount) || 1));
+          const anchorOnly = existingProfile.descriptors.slice(0, anchorCount);
+          const cmp = engine.compareDescriptorToProfile(
+            extracted.descriptor,
+            anchorOnly,
+            engine.ALTERNATE_APPEARANCE_THRESHOLD
+          );
+          if (!cmp.matched) {
+            const capturePath = saveSecurityCapture(primary.buf, primary.ext, 'alt_mismatch');
+            appendSecurityAlert({
+              type: 'face_mismatch',
+              sub: authSub,
+              userName: currentUser.name || currentUser.email || authSub,
+              userEmail: currentUser.email || null,
+              similarity: cmp.similarity,
+              distance: cmp.distance,
+              ip: clientIp,
+              capturePath,
+              message: `Percobaan tambah tampilan alternatif di akun ${currentUser.name || currentUser.email} ditolak — wajah berbeda jauh (kemiripan ${cmp.similarity}%).`,
+            });
+            return sendJson(req, res, 403, {
+              error: `Wajah tidak cocok dengan pemilik akun (kemiripan ${cmp.similarity}%). Hanya pemilik asli yang dapat menambah variasi kacamata/atribut.`,
+              code: 'FACE_MISMATCH',
+              similarity: cmp.similarity,
+            });
+          }
+
+          const descriptors = [...existingProfile.descriptors];
+          if (descriptors.length < 6) {
+            descriptors.push(extracted.descriptor);
+          } else if (descriptors.length > anchorCount) {
+            descriptors.splice(anchorCount, 1);
+            descriptors.push(extracted.descriptor);
+          }
+          const nowIso = new Date().toISOString();
+          saveFaceProfile(authSub, {
+            ...existingProfile,
+            descriptors,
+            updatedAt: nowIso,
+          });
+          return sendJson(req, res, 200, {
+            ok: true,
+            sampleCount: descriptors.length,
+            similarity: cmp.similarity,
+          });
+        } catch (e) {
+          return sendJson(req, res, 400, {
+            error: (e && e.message) || 'Gagal menambah tampilan alternatif Face ID.',
+          });
+        }
+      }, MAX_BODY_FACE_BYTES);
+    }
+
+    // 0c6. Pendaftaran wajah 1x untuk akun lama yang sudah login namun belum punya profil wajah
+    if (req.method === 'POST' && pathname === '/auth/face/enroll-session') {
+      if (!authSub || !currentUser) return sendJson(req, res, 401, { error: 'Silakan login terlebih dahulu' });
+      if (!checkRateLimit(req, 'face_enroll', 12, 10 * 60 * 1000)) {
+        return sendJson(req, res, 429, { error: 'Terlalu banyak percobaan pendaftaran wajah. Coba lagi nanti.' });
+      }
+      if (hasFaceEnrolled(authSub)) {
+        return sendJson(req, res, 200, { ok: true, alreadyEnrolled: true });
+      }
+      return readJsonBody(req, async (err, body) => {
+        if (err || !body || typeof body.imageBase64 !== 'string') {
+          return sendJson(req, res, 400, { error: 'Foto wajah dari kamera wajib dikirim.' });
+        }
+        try {
+          const primary = decodeBase64ImageToBuffer(body.imageBase64);
+          const engine = getFaceEngine();
+          const extracted = await engine.extractSingleFaceDescriptor(primary.buf);
+          if (!extracted.ok) {
+            return sendJson(req, res, 400, { error: extracted.error, code: extracted.code });
+          }
+
+          const descriptorsToSave = [extracted.descriptor];
+          const extraFrames = [];
+          if (typeof body.livenessBase64 === 'string' && body.livenessBase64.trim()) {
+            extraFrames.push(body.livenessBase64);
+          }
+          if (Array.isArray(body.samples)) {
+            for (const s of body.samples) {
+              if (typeof s === 'string' && s.trim() && extraFrames.length < 3) extraFrames.push(s);
+            }
+          }
+          if (extraFrames.length > 0) {
+            const lastBuf = decodeBase64ImageToBuffer(extraFrames[extraFrames.length - 1]).buf;
+            const diffCheck = await engine.checkFramesNotIdentical(primary.buf, lastBuf);
+            if (!diffCheck.ok) {
+              return sendJson(req, res, 400, {
+                error: 'Kamera terdeteksi diam/beku. Gerakkan sedikit kepala atau kedipkan mata lalu coba lagi.',
+                code: 'STATIC_FRAME',
+              });
+            }
+            for (const rawFrame of extraFrames) {
+              if (descriptorsToSave.length >= 3) break;
+              try {
+                const fBuf = decodeBase64ImageToBuffer(rawFrame).buf;
+                const extExtra = await engine.extractSingleFaceDescriptor(fBuf);
+                if (!extExtra.ok) continue;
+                const selfDist = engine.euclideanDistance(extracted.descriptor, extExtra.descriptor);
+                if (selfDist > 0.54) {
+                  return sendJson(req, res, 400, {
+                    error: 'Wajah berubah selama pemindaian. Pastikan hanya Anda di depan kamera.',
+                    code: 'LIVENESS_MISMATCH',
+                  });
+                }
+                if (selfDist >= 0.08) descriptorsToSave.push(extExtra.descriptor);
+              } catch {}
+            }
+          }
+
+          const users = loadUsers();
+          let dupOwner = null;
+          for (const dVec of descriptorsToSave) {
+            dupOwner = findDuplicateFaceOwner(users, authSub, dVec);
+            if (dupOwner) break;
+          }
+          if (dupOwner) {
+            const capturePath = saveSecurityCapture(primary.buf, primary.ext, 'dup_enroll');
+            appendSecurityAlert({
+              type: 'duplicate_face_enroll',
+              sub: authSub,
+              userName: currentUser.name || currentUser.email || authSub,
+              userEmail: currentUser.email || null,
+              matchedOwnerSub: dupOwner.sub,
+              matchedOwnerName: dupOwner.name,
+              matchedOwnerEmail: dupOwner.email,
+              similarity: dupOwner.similarity,
+              distance: dupOwner.distance,
+              ip: clientIp,
+              capturePath,
+              message: `Wajah yang dicoba didaftarkan pada akun ${currentUser.name || currentUser.email} cocok (${dupOwner.similarity}%) dengan akun lain milik ${dupOwner.name}.`,
+            });
+            return sendJson(req, res, 403, {
+              error: `Pendaftaran ditolak! Wajah ini sudah terdaftar pada akun peserta lain (${dupOwner.name}).`,
+              code: 'DUPLICATE_FACE',
+            });
+          }
+
+          ensureUserDirs(authSub);
+          const refPhotoPath = saveBase64ToUploadFile(
+            body.imageBase64,
+            'face_ref',
+            'image/jpeg',
+            userUploadsDir(authSub)
+          );
+          const nowIso = new Date().toISOString();
+          saveFaceProfile(authSub, {
+            enrolledAt: nowIso,
+            updatedAt: nowIso,
+            lastVerifiedAt: nowIso,
+            model: 'face-api-resnet34-128d',
+            score: extracted.score,
+            anchorCount: descriptorsToSave.length,
+            descriptors: descriptorsToSave,
+            refPhotoPath,
+          });
+          if (users[authSub]) {
+            users[authSub].faceEnrolledAt = nowIso;
+            saveUsers(users);
+          }
+          return sendJson(req, res, 200, {
+            ok: true,
+            faceEnrolled: true,
+            sampleCount: descriptorsToSave.length,
+            facePhotoUrl: resolveImageUrlForClient(req, refPhotoPath),
+          });
+        } catch (e) {
+          return sendJson(req, res, 400, {
+            error: (e && e.message) || 'Gagal mendaftarkan wajah.',
+          });
+        }
+      }, MAX_BODY_FACE_BYTES);
+    }
+
+    // 0c7. Verifikasi Wajah + Tanggal WIB + Lokasi Geofence Kantor untuk Mengesahkan Absensi Hari Ini
+    // - Memvalidasi tanggal hari ini (WIB, bukan Sabtu/Minggu)
+    // - Memvalidasi GPS berada di dalam radius geofence kantor
+    // - Memvalidasi wajah cocok dengan pemilik akun
+    // - PENTING: Jam realtime masuk (jamRealtimeMasuk) tetap memakai waktu kedatangan pertama
+    //   (dari auto-detect geofence saat tiba, atau verifikasi pertama hari itu).
+    //   Verifikasi lanjutan/kedua TIDAK pernah mengubah jam realtime awal!
+    if (req.method === 'POST' && pathname === '/attendance/verify-face') {
+      if (!authSub || !currentUser) return sendJson(req, res, 401, { error: 'Silakan login terlebih dahulu' });
+      if (!checkRateLimit(req, 'att_face_verify', 24, 10 * 60 * 1000)) {
+        const retry = getRateLimitRetryAfterSec(req, 'att_face_verify', 60);
+        return sendJson(
+          req,
+          res,
+          429,
+          { error: 'Terlalu banyak percobaan verifikasi absensi. Tunggu sebentar lalu coba lagi.' },
+          { 'Retry-After': String(retry) }
+        );
+      }
+
+      const todayWib = getTodayWibISO();
+      if (isWeekendWibISO(todayWib)) {
+        return sendJson(req, res, 400, {
+          error: 'Hari Sabtu & Minggu otomatis libur, tidak perlu verifikasi absensi.',
+          code: 'WEEKEND_HOLIDAY',
+        });
+      }
+
+      const faceProfile = loadFaceProfile(authSub);
+      if (!faceProfile || !Array.isArray(faceProfile.descriptors) || faceProfile.descriptors.length === 0) {
+        return sendJson(req, res, 409, {
+          error: 'Wajah Anda belum terdaftar. Daftarkan wajah terlebih dahulu (cukup 1 kali).',
+          code: 'NOT_ENROLLED',
+        });
+      }
+
+      const settings = loadSettings();
+      const zones = getConfiguredGeofences(settings);
+      if (zones.length === 0) {
+        return sendJson(req, res, 400, {
+          error: 'Titik lokasi geofence magang belum diatur oleh Admin.',
+          code: 'NO_GEOFENCE_CONFIG',
+        });
+      }
+
+      return readJsonBody(req, async (err, body) => {
+        if (err || !body || typeof body.imageBase64 !== 'string') {
+          return sendJson(req, res, 400, { error: 'Foto wajah dari kamera wajib dikirim.' });
+        }
+
+        // 1. Validasi tanggal perangkat terhadap tanggal server WIB
+        if (typeof body.clientDate === 'string' && body.clientDate.trim()) {
+          const cleanClientDate = body.clientDate.trim().slice(0, 10);
+          if (cleanClientDate !== todayWib) {
+            return sendJson(req, res, 400, {
+              error: `Tanggal perangkat (${cleanClientDate}) tidak sesuai dengan tanggal hari ini (${todayWib}). Pastikan jam & tanggal HP otomatis.`,
+              code: 'DATE_MISMATCH',
+              serverDate: todayWib,
+            });
+          }
+        }
+
+        // 2. Validasi GPS berada dalam salah satu radius geofence (kantor, terminal, dll.)
+        const userLat = Number(body.latitude);
+        const userLng = Number(body.longitude);
+        const userAcc = Number(body.accuracy);
+        if (!Number.isFinite(userLat) || !Number.isFinite(userLng)) {
+          return sendJson(req, res, 400, {
+            error: 'Lokasi GPS tidak terdeteksi. Aktifkan GPS dan izinkan lokasi untuk verifikasi absensi.',
+            code: 'LOCATION_REQUIRED',
+          });
+        }
+        const geoMatch = findMatchingGeofenceServer(userLat, userLng, userAcc, zones);
+        if (!geoMatch.inside || !geoMatch.matchedZone) {
+          const near = geoMatch.nearestZone;
+          const nearLabel = near ? `${near.name} (jarak ${geoMatch.nearestDistanceMeters}m, batas ${near.radius}m)` : `jarak ${geoMatch.distanceMeters}m`;
+          return sendJson(req, res, 403, {
+            error: `Anda berada di luar semua area lokasi magang — terdekat: ${nearLabel}. Verifikasi wajah hanya dapat dilakukan saat berada di area kantor/terminal.`,
+            code: 'OUTSIDE_GEOFENCE',
+            distanceMeters: geoMatch.nearestDistanceMeters,
+            radius: near ? near.radius : undefined,
+            nearestLocationName: near ? near.name : undefined,
+          });
+        }
+        const matchedZone = geoMatch.matchedZone;
+        const distMeters = geoMatch.distanceMeters;
+
+        // 3. Validasi wajah 128D pemilik akun
+        try {
+          const primary = decodeBase64ImageToBuffer(body.imageBase64);
+          const engine = getFaceEngine();
+          const extracted = await engine.extractSingleFaceDescriptor(primary.buf);
+          if (!extracted.ok) {
+            return sendJson(req, res, 400, { error: extracted.error, code: extracted.code });
+          }
+
+          if (typeof body.livenessBase64 === 'string' && body.livenessBase64.trim()) {
+            const second = decodeBase64ImageToBuffer(body.livenessBase64);
+            const diffCheck = await engine.checkFramesNotIdentical(primary.buf, second.buf);
+            if (!diffCheck.ok) {
+              return sendJson(req, res, 400, {
+                error: 'Kamera terdeteksi diam/beku. Gerakkan sedikit wajah atau kedipkan mata lalu coba lagi.',
+                code: 'STATIC_FRAME',
+              });
+            }
+          }
+
+          const cmp = engine.compareDescriptorToProfile(
+            extracted.descriptor,
+            faceProfile.descriptors,
+            engine.FACE_MATCH_THRESHOLD
+          );
+          if (!cmp.matched) {
+            if (!checkRateLimit(req, 'face_mismatch', 6, 10 * 60 * 1000)) {
+              const retry = getRateLimitRetryAfterSec(req, 'face_mismatch', 60);
+              return sendJson(
+                req,
+                res,
+                429,
+                {
+                  error: 'Terlalu banyak percobaan wajah tidak cocok. Tunggu 10 menit lalu coba lagi.',
+                  code: 'FACE_MISMATCH_LOCKED',
+                },
+                { 'Retry-After': String(retry) }
+              );
+            }
+            const capturePath = saveSecurityCapture(primary.buf, primary.ext, 'att_mismatch');
+            appendSecurityAlert({
+              type: 'attendance_face_mismatch',
+              sub: authSub,
+              userName: currentUser.name || currentUser.email || authSub,
+              userEmail: currentUser.email || null,
+              similarity: cmp.similarity,
+              distance: cmp.distance,
+              distanceMeters: distMeters,
+              ip: clientIp,
+              capturePath,
+              message: `Verifikasi wajah absensi tanggal ${todayWib} pada akun ${currentUser.name || currentUser.email} ditolak — wajah tidak cocok (kemiripan ${cmp.similarity}%, jarak ${distMeters}m dari kantor).`,
+            });
+            return sendJson(req, res, 403, {
+              error: `Verifikasi wajah gagal! Wajah tidak cocok dengan pemilik akun (kemiripan ${cmp.similarity}%). Percobaan ini telah dicatat untuk Admin.`,
+              code: 'FACE_MISMATCH',
+              similarity: cmp.similarity,
+            });
+          }
+
+          // Pembelajaran adaptif terkunci jangkar agar makin cepat & tahan kacamata/cahaya
+          const nowIso = new Date().toISOString();
+          const nowHHMM = getCurrentWibHHMM();
+          const descriptors = Array.isArray(faceProfile.descriptors) ? [...faceProfile.descriptors] : [];
+          const anchorCount = Math.max(1, Math.min(3, Number(faceProfile.anchorCount) || 1));
+          const anchorDist = descriptors[0]
+            ? engine.euclideanDistance(extracted.descriptor, descriptors[0])
+            : cmp.distance;
+          if (cmp.distance <= 0.48 && anchorDist <= 0.48 && cmp.distance >= 0.16) {
+            if (descriptors.length < 5) {
+              descriptors.push(extracted.descriptor);
+            } else if (descriptors.length > anchorCount) {
+              descriptors.splice(anchorCount, 1);
+              descriptors.push(extracted.descriptor);
+            }
+          }
+          saveFaceProfile(authSub, {
+            ...faceProfile,
+            descriptors,
+            lastVerifiedAt: nowIso,
+            updatedAt: nowIso,
+          });
+
+          // 4. Catat / sahkan absensi hari ini dengan mempertahankan waktu kedatangan awal (verifikasi pertama saja!)
+          const db = loadDbFor(authSub);
+          const list = Array.isArray(db.absensiEntries) ? [...db.absensiEntries] : [];
+          const existingIdx = list.findIndex((e) => e && e.date === todayWib);
+          const existing = existingIdx >= 0 ? list[existingIdx] : null;
+          const staticTimes = getStaticTimesForDateServer(todayWib);
+
+          // Jika hari ini sudah pernah diverifikasi wajah sebelumnya:
+          // JANGAN ubah jamRealtimeMasuk ataupun jam verifikasi pertama!
+          if (existing && existing.faceVerified) {
+            return sendJson(req, res, 200, {
+              ok: true,
+              alreadyVerified: true,
+              keptArrivalTime: true,
+              date: todayWib,
+              similarity: cmp.similarity,
+              distanceMeters: distMeters,
+              locationName: existing.faceVerifiedLocationName || matchedZone.name,
+              entry: existing,
+              absensiEntries: list,
+            });
+          }
+
+          const hadArrivalTime = !!(
+            existing &&
+            typeof existing.jamRealtimeMasuk === 'string' &&
+            existing.jamRealtimeMasuk.trim() !== ''
+          );
+          const preservedRealtime = hadArrivalTime ? existing.jamRealtimeMasuk.trim() : nowHHMM;
+
+          const updatedEntry = existing
+            ? {
+                ...existing,
+                status: existing.status && existing.status !== 'masuk' ? existing.status : 'masuk',
+                jamStatikMasuk: existing.jamStatikMasuk || staticTimes.masuk,
+                jamKeluar: existing.jamKeluar || staticTimes.keluar,
+                jamRealtimeMasuk: preservedRealtime,
+                faceVerified: true,
+                faceVerifiedAt: nowIso,
+                faceVerifiedTime: nowHHMM,
+                faceVerifiedSimilarity: cmp.similarity,
+                faceVerifiedDistanceMeters: distMeters,
+                faceVerifiedLocationName: matchedZone.name,
+                faceVerifiedLat: Number(userLat.toFixed(6)),
+                faceVerifiedLng: Number(userLng.toFixed(6)),
+              }
+            : {
+                id: `${Date.now()}_${todayWib}`,
+                date: todayWib,
+                status: 'masuk',
+                jamStatikMasuk: staticTimes.masuk,
+                jamRealtimeMasuk: preservedRealtime,
+                jamKeluar: staticTimes.keluar,
+                kegiatan: '',
+                keterangan: '',
+                faceVerified: true,
+                faceVerifiedAt: nowIso,
+                faceVerifiedTime: nowHHMM,
+                faceVerifiedSimilarity: cmp.similarity,
+                faceVerifiedDistanceMeters: distMeters,
+                faceVerifiedLocationName: matchedZone.name,
+                faceVerifiedLat: Number(userLat.toFixed(6)),
+                faceVerifiedLng: Number(userLng.toFixed(6)),
+              };
+
+          if (existingIdx >= 0) {
+            list[existingIdx] = updatedEntry;
+          } else {
+            list.unshift(updatedEntry);
+          }
+          db.absensiEntries = list.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+          db.rev = (db.rev || 0) + 1;
+          db.updatedAt = nowIso;
+          saveDbFor(authSub, db);
+
+          return sendJson(req, res, 200, {
+            ok: true,
+            alreadyVerified: false,
+            keptArrivalTime: hadArrivalTime,
+            date: todayWib,
+            similarity: cmp.similarity,
+            distanceMeters: distMeters,
+            locationName: matchedZone.name,
+            entry: updatedEntry,
+            absensiEntries: db.absensiEntries,
+          });
+        } catch (e) {
+          return sendJson(req, res, 400, {
+            error: (e && e.message) || 'Gagal memproses verifikasi wajah absensi.',
+          });
+        }
+      }, MAX_BODY_FACE_BYTES);
     }
 
     // 0d. Ganti password aman (wajib sesi valid + verifikasi password lama)
@@ -1529,6 +2963,18 @@ const requestHandler = (req, res) => {
       return sendJson(req, res, 401, { error: 'Silakan login terlebih dahulu' });
     }
 
+    // Rate limit khusus endpoint API/Sync/Admin (maks 120 req/menit per IP)
+    if ((isProtected || pathname.startsWith('/admin')) && !checkRateLimit(req, 'api', 120, 60 * 1000)) {
+      const retry = getRateLimitRetryAfterSec(req, 'api', 30);
+      return sendJson(
+        req,
+        res,
+        429,
+        { error: 'Permintaan API terlalu cepat. Tunggu beberapa detik lalu coba lagi.' },
+        { 'Retry-After': String(retry) }
+      );
+    }
+
     // ===== Endpoint Admin (role diverifikasi ketat dari database server) =====
     const isAdmin = !!(currentUser && currentUser.role === 'admin');
 
@@ -1536,18 +2982,99 @@ const requestHandler = (req, res) => {
       if (!authSub) return sendJson(req, res, 401, { error: 'Silakan login terlebih dahulu' });
       if (!isAdmin) return sendJson(req, res, 403, { error: 'Akses admin diperlukan' });
 
+      if (req.method === 'GET' && pathname === '/admin/notifications') {
+        const users = loadUsers();
+        const summary = collectLateNotifications(users);
+        return sendJson(req, res, 200, { ok: true, ...summary });
+      }
+
+      if (req.method === 'POST' && pathname === '/admin/notifications/read') {
+        return readJsonBody(req, (err, body) => {
+          if (err || !body) return sendJson(req, res, 400, { error: 'Data tidak valid' });
+          const users = loadUsers();
+          const state = loadAdminNotifState();
+          const nextSet = new Set(state.readIds);
+          if (body.all === true) {
+            const summary = collectLateNotifications(users);
+            for (const item of summary.notifications) {
+              nextSet.add(item.id);
+            }
+          } else if (Array.isArray(body.ids)) {
+            for (const id of body.ids) {
+              const cleanId = sanitizeText(id, 120);
+              if (cleanId) nextSet.add(cleanId);
+            }
+          } else if (typeof body.id === 'string' && body.id.trim()) {
+            nextSet.add(sanitizeText(body.id, 120));
+          }
+          saveAdminNotifState({ readIds: Array.from(nextSet) });
+          const updated = collectLateNotifications(users);
+          return sendJson(req, res, 200, { ok: true, ...updated });
+        }, MAX_BODY_AUTH_BYTES);
+      }
+
+      if (req.method === 'GET' && pathname === '/admin/security-alerts') {
+        const list = loadSecurityAlerts().map((a) => ({
+          ...a,
+          captureUrl: a.capturePath ? resolveImageUrlForClient(req, a.capturePath) : null,
+        }));
+        const unreadCount = list.filter((a) => !a.read).length;
+        return sendJson(req, res, 200, { ok: true, unreadCount, alerts: list });
+      }
+
+      if (req.method === 'POST' && pathname === '/admin/security-alerts/read') {
+        return readJsonBody(req, (err, body) => {
+          if (err || !body) return sendJson(req, res, 400, { error: 'Data tidak valid' });
+          const list = loadSecurityAlerts();
+          for (const item of list) {
+            if (body.all === true || (typeof body.id === 'string' && item.id === body.id)) {
+              item.read = true;
+            }
+          }
+          saveSecurityAlerts(list);
+          const formatted = list.map((a) => ({
+            ...a,
+            captureUrl: a.capturePath ? resolveImageUrlForClient(req, a.capturePath) : null,
+          }));
+          return sendJson(req, res, 200, {
+            ok: true,
+            unreadCount: formatted.filter((a) => !a.read).length,
+            alerts: formatted,
+          });
+        }, MAX_BODY_AUTH_BYTES);
+      }
+
+      if (req.method === 'POST' && pathname === '/admin/reset-face') {
+        return readJsonBody(req, (err, body) => {
+          if (err || !body) return sendJson(req, res, 400, { error: 'Data tidak valid' });
+          const rawSub = sanitizeSub(body.sub);
+          if (!rawSub) return sendJson(req, res, 400, { error: 'Sub user wajib diisi' });
+          const users = loadUsers();
+          const canonicalSub = resolveCanonicalSub(users, rawSub);
+          if (!canonicalSub || !users[canonicalSub]) {
+            return sendJson(req, res, 404, { error: 'User tidak ditemukan' });
+          }
+          deleteFaceProfile(canonicalSub);
+          delete users[canonicalSub].faceEnrolledAt;
+          saveUsers(users);
+          return sendJson(req, res, 200, { ok: true, sub: canonicalSub, faceEnrolled: false });
+        }, MAX_BODY_AUTH_BYTES);
+      }
+
       if (req.method === 'GET' && pathname === '/admin/users') {
         const users = loadUsers();
         const list = Object.keys(users)
           .filter((k) => !k.startsWith('__') && users[k] && typeof users[k] === 'object' && !users[k].mergedInto)
           .map((k) => {
             const u = users[k];
+            const targetSub = u.sub || k;
             let db = null;
             try {
-              db = loadDbFor(u.sub || k);
+              db = loadDbFor(targetSub);
             } catch {}
+            const faceProf = loadFaceProfile(targetSub);
             return {
-              sub: u.sub || k,
+              sub: targetSub,
               name: u.name || '',
               email: u.email || null,
               username: u.username || null,
@@ -1556,6 +3083,9 @@ const requestHandler = (req, res) => {
               lastLoginAt: u.lastLoginAt || null,
               attendanceCount: Array.isArray(db && db.absensiEntries) ? db.absensiEntries.length : 0,
               reportCount: Array.isArray(db && db.reports) ? db.reports.length : 0,
+              faceEnrolled: !!faceProf,
+              faceEnrolledAt: (faceProf && faceProf.enrolledAt) || null,
+              facePhotoUrl: faceProf && faceProf.refPhotoPath ? resolveImageUrlForClient(req, faceProf.refPhotoPath) : null,
             };
           })
           .sort((a, b) => String(a.name).localeCompare(String(b.name)));
@@ -1653,6 +3183,10 @@ const requestHandler = (req, res) => {
             targetIdx >= 0
               ? String(existingList[targetIdx].id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`)
               : reqId || `adm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const preservedFaceMeta =
+            targetIdx >= 0 && status === 'masuk'
+              ? pickServerFaceVerificationFields(existingList[targetIdx])
+              : {};
           const nextEntry = {
             id: finalId,
             date,
@@ -1663,6 +3197,7 @@ const requestHandler = (req, res) => {
             jamKeluar: sanitizeText(rawEntry.jamKeluar || '', 20),
             kegiatan: sanitizeText(rawEntry.kegiatan || '', 500),
             keterangan: sanitizeText(rawEntry.keterangan || '', 300),
+            ...preservedFaceMeta,
           };
           if (targetIdx >= 0) {
             existingList[targetIdx] = nextEntry;
@@ -1751,42 +3286,55 @@ const requestHandler = (req, res) => {
       if (req.method === 'POST' && pathname === '/admin/settings') {
         return readJsonBody(req, (err, body) => {
           if (err || !body) return sendJson(req, res, 400, { error: 'Data tidak valid' });
-          const geo = body.geofence || {};
-          const lat = Number(geo.lat);
-          const lng = Number(geo.lng);
-          const radius = Number(geo.radius);
-          if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) {
-            return sendJson(req, res, 400, { error: 'Koordinat latitude/longitude tidak valid' });
+          const normalized = normalizeGeofenceList(body.geofences, body.geofence);
+          if (normalized.length === 0) {
+            return sendJson(req, res, 400, { error: 'Minimal 1 lokasi geofence dengan koordinat latitude/longitude valid wajib diisi.' });
           }
           const settings = loadSettings();
-          settings.geofence = {
-            lat,
-            lng,
-            radius: Math.min(5000, Math.max(10, Number.isFinite(radius) ? radius : 150)),
-          };
+          settings.geofences = normalized;
+          // Pertahankan settings.geofence menunjuk lokasi utama (indeks 0) demi kompatibilitas aplikasi lama
+          settings.geofence = normalized[0];
           saveSettings(settings);
-          return sendJson(req, res, 200, { ok: true, geofence: settings.geofence });
+          return sendJson(req, res, 200, {
+            ok: true,
+            geofence: settings.geofence,
+            geofences: settings.geofences,
+          });
         }, MAX_BODY_AUTH_BYTES);
       }
 
       return sendJson(req, res, 404, { error: 'Endpoint admin tidak ditemukan' });
     }
 
-    // Pengaturan geofence untuk user yang login
+    // Pengaturan geofence (multi-lokasi) untuk user yang login
     if (req.method === 'GET' && pathname === '/settings') {
       const settings = loadSettings();
-      return sendJson(req, res, 200, { ok: true, geofence: settings.geofence || null });
+      const zones = getConfiguredGeofences(settings);
+      return sendJson(req, res, 200, {
+        ok: true,
+        geofence: zones[0] || null,
+        geofences: zones,
+      });
     }
 
     // 0e. Proxy tile peta ter-cache (mengatasi "Access blocked" dari tile.openstreetmap.org di Web/APK)
     const tileMatch = req.method === 'GET' && pathname.match(/^\/map-tile\/(\d{1,2})\/(\d{1,7})\/(\d{1,7})\.png$/);
     if (tileMatch) {
+      if (!checkRateLimit(req, 'map', 240, 60 * 1000)) {
+        const retry = getRateLimitRetryAfterSec(req, 'map', 30);
+        return sendJson(req, res, 429, { error: 'Permintaan tile peta terlalu banyak' }, { 'Retry-After': String(retry) });
+      }
       const z = parseInt(tileMatch[1], 10);
       const x = parseInt(tileMatch[2], 10);
       const y = parseInt(tileMatch[3], 10);
       const maxTile = Math.pow(2, z);
       if (z < 10 || z > 19 || x < 0 || x >= maxTile || y < 0 || y >= maxTile) {
         return sendJson(req, res, 400, { error: 'Koordinat tile tidak valid' });
+      }
+      const cacheKey = `${z}/${x}/${y}`;
+      const isCached = mapTileCache.has(cacheKey);
+      if (!isCached && !checkRateLimit(req, 'map_upstream', 100, 60 * 1000, 'global')) {
+        return sendJson(req, res, 429, { error: 'Batas muat peta sementara tercapai, coba sebentar lagi' }, { 'Retry-After': '15' });
       }
       return getMapTile(z, x, y).then((buf) => {
         if (!buf) return sendJson(req, res, 502, { error: 'Gagal memuat tile peta' });
@@ -1799,6 +3347,18 @@ const requestHandler = (req, res) => {
         });
         res.end(buf);
       });
+    }
+
+    // 1b. Foto tangkapan keamanan (face mismatch) — HANYA dapat diakses Admin terverifikasi!
+    if (req.method === 'GET' && pathname.startsWith('/security-captures/')) {
+      if (!authSub || !isAdmin) {
+        return sendJson(req, res, 403, { error: 'Akses admin diperlukan' });
+      }
+      const filename = path.basename(pathname.slice('/security-captures/'.length));
+      const base = path.resolve(SECURITY_CAPTURES_DIR);
+      const filePath = path.resolve(base, filename);
+      if (filePath.startsWith(base + path.sep) && serveStaticFile(req, res, filePath, ALLOWED_UPLOAD_EXTS)) return;
+      return sendJson(req, res, 404, { error: 'Foto tidak ditemukan' });
     }
 
     // 1. Layani file foto: ketat hanya ekstensi gambar terverifikasi (anti path traversal & anti XSS)
@@ -1883,7 +3443,7 @@ const requestHandler = (req, res) => {
         if (body.absensiProfile && typeof body.absensiProfile === 'object') {
           current.absensiProfile = mergeProfileSafe(current.absensiProfile, body.absensiProfile);
         }
-        if (Array.isArray(body.absensiCustomStatuses) && body.absensiCustomStatuses.length > 0) {
+        if (Array.isArray(body.absensiCustomStatuses)) {
           current.absensiCustomStatuses = body.absensiCustomStatuses.slice(0, 50).map((s) => sanitizeText(s, 100)).filter(Boolean);
         }
         if (Array.isArray(body.draftPhotos)) {
@@ -1892,7 +3452,7 @@ const requestHandler = (req, res) => {
             uri: normalizeIncomingImageUrl(d.uri),
           }));
         }
-        if (Array.isArray(body.quickTemplates) && body.quickTemplates.length > 0) {
+        if (Array.isArray(body.quickTemplates)) {
           current.quickTemplates = body.quickTemplates.slice(0, 50).map((s) => sanitizeText(s, 300)).filter(Boolean);
         }
         if (body.profilUser && typeof body.profilUser === 'object') {
@@ -1917,6 +3477,12 @@ const requestHandler = (req, res) => {
             image: normalizeIncomingImageUrl(r.image),
           }));
         }
+        if (Array.isArray(body.upserts)) {
+          body.upserts = body.upserts.slice(0, 500).map((r) => ({
+            ...r,
+            image: normalizeIncomingImageUrl(r.image),
+          }));
+        }
         const current = loadDbFor(authSub);
         const next = mergeState(current, body);
         saveDbFor(authSub, next);
@@ -1924,20 +3490,69 @@ const requestHandler = (req, res) => {
       }, MAX_BODY_SYNC_BYTES);
     }
 
-    // 8. Endpoint Download Aplikasi Android (.apk)
-    if (req.method === 'GET' && (pathname === '/download-apk' || action === 'download-apk')) {
+    // 8. Endpoint Download Aplikasi Android (.apk) — dilindungi rate-limit & batas unduhan paralel anti-DDoS bandwidth
+    if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/download-apk' || action === 'download-apk')) {
       const apkFile = path.join(__dirname, 'apk', 'pkl-jaya.apk');
       if (!fs.existsSync(apkFile)) {
         return sendJson(req, res, 404, { error: 'APK belum tersedia' });
       }
+      const stat = fs.statSync(apkFile);
+      if (req.method === 'HEAD') {
+        res.writeHead(200, {
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Disposition': 'attachment; filename="PKL JAYA.apk"',
+          'Content-Length': stat.size,
+          ...getCorsHeaders(req),
+          ...getSecurityHeaders(req),
+        });
+        return res.end();
+      }
+      if (!checkRateLimit(req, 'apk', 4, 10 * 60 * 1000)) {
+        const retry = getRateLimitRetryAfterSec(req, 'apk', 60);
+        return sendJson(
+          req,
+          res,
+          429,
+          { error: 'Terlalu banyak unduhan APK dari jaringan Anda. Coba lagi beberapa menit lagi.' },
+          { 'Retry-After': String(retry) }
+        );
+      }
+      if (activeApkDownloads >= MAX_CONCURRENT_APK_DOWNLOADS) {
+        return sendJson(
+          req,
+          res,
+          503,
+          { error: 'Server unduhan APK sedang sibuk. Tunggu sebentar lalu coba lagi.' },
+          { 'Retry-After': '30' }
+        );
+      }
+      activeApkDownloads += 1;
+      let released = false;
+      const releaseSlot = () => {
+        if (released) return;
+        released = true;
+        activeApkDownloads = Math.max(0, activeApkDownloads - 1);
+      };
+      // Beri waktu longgar 3 menit khusus unduhan file APK 75 MB untuk sinyal seluler lambat
+      if (typeof req.setTimeout === 'function') req.setTimeout(180000);
       res.writeHead(200, {
         'Content-Type': 'application/vnd.android.package-archive',
         'Content-Disposition': 'attachment; filename="PKL JAYA.apk"',
-        'Content-Length': fs.statSync(apkFile).size,
+        'Content-Length': stat.size,
         ...getCorsHeaders(req),
         ...getSecurityHeaders(req),
       });
-      fs.createReadStream(apkFile).pipe(res);
+      const stream = fs.createReadStream(apkFile);
+      stream.on('error', () => {
+        releaseSlot();
+        if (!res.writableEnded) res.end();
+      });
+      res.on('finish', releaseSlot);
+      res.on('close', () => {
+        releaseSlot();
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
       return;
     }
 
@@ -2030,13 +3645,26 @@ safeChmod(path.join(__dirname, '..', '.env'), 0o600);
 ensureAdminUser();
 unifyExistingDuplicateAccounts();
 
-const server = http.createServer(requestHandler);
+// Hardening socket & timeout anti-Slowloris / exhaustion pada server HTTP & HTTPS
+function hardenHttpServer(srv) {
+  srv.headersTimeout = 10000;      // Maks 10 detik untuk mengirim header (blokir Slowloris)
+  srv.requestTimeout = 35000;      // Maks 35 detik per request normal
+  srv.keepAliveTimeout = 5000;     // Putus koneksi keep-alive idle setelah 5 detik
+  srv.maxRequestsPerSocket = 100;  // Cegah satu socket menahan worker terus-menerus
+  srv.maxHeadersCount = 64;        // Batasi header berlebihan
+  srv.maxConnections = 250;        // Batas keras total koneksi TCP serentak
+  return srv;
+}
+
+const server = hardenHttpServer(http.createServer(requestHandler));
 
 let secureServer = null;
 if (fs.existsSync(CERT_FILE) && fs.existsSync(KEY_FILE)) {
-  secureServer = https.createServer(
-    { cert: fs.readFileSync(CERT_FILE), key: fs.readFileSync(KEY_FILE) },
-    requestHandler,
+  secureServer = hardenHttpServer(
+    https.createServer(
+      { cert: fs.readFileSync(CERT_FILE), key: fs.readFileSync(KEY_FILE) },
+      requestHandler,
+    )
   );
 }
 
@@ -2052,6 +3680,12 @@ server.listen(PORT, '0.0.0.0', () => {
     ips.forEach((ip) => console.log(`  Akses LAN : http://${ip}:${PORT}`));
   }
   console.log('=====================================================');
+  // Pra-pemanasan model AI pengenalan wajah di latar belakang agar verifikasi pertama langsung cepat (<300ms)
+  setTimeout(() => {
+    getFaceEngine()
+      .warmUpModels()
+      .catch(() => {});
+  }, 600);
 });
 
 if (secureServer) {

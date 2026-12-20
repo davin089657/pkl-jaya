@@ -25,9 +25,17 @@ import * as Location from 'expo-location';
 import { useThemeMode } from '../context/ThemeContext';
 import { useResponsive } from '../lib/responsive';
 import { showAlert } from '../lib/alert';
-import { fetchAppData, pushAppData, fetchAppDataStatus, fetchGeofenceSettings, GeofenceSettings } from '../lib/sync';
-import { getStoredUser } from '../lib/auth';
-import { GEOFENCE_DONE_DATE_KEY, isWeekendISO, getLocationPositionSafe, GeoCheckStatus } from '../lib/geofence';
+import { fetchAppData, pushAppData, fetchAppDataStatus, fetchGeofenceList, GeofenceZone } from '../lib/sync';
+import { getStoredUser, GoogleUser } from '../lib/auth';
+import FaceVerificationScreen from './FaceVerificationScreen';
+import {
+  GEOFENCE_DONE_DATE_KEY,
+  isWeekendISO,
+  getLocationPositionSafe,
+  findBestGeofenceMatch,
+  GeoCheckStatus,
+  todayISO,
+} from '../lib/geofence';
 import {
   UnifiedProfile,
   DEFAULT_UNIFIED_PROFILE,
@@ -95,10 +103,16 @@ interface Entry {
   status: DayStatus;
   customStatus?: string; // status/alasan kehadiran custom
   jamStatikMasuk: string; // otomatis
-  jamRealtimeMasuk: string; // diisi manual oleh peserta
+  jamRealtimeMasuk: string; // diisi otomatis geofence / verifikasi pertama
   jamKeluar: string; // otomatis
   kegiatan: string;
   keterangan: string;
+  faceVerified?: boolean;
+  faceVerifiedAt?: string;
+  faceVerifiedTime?: string;
+  faceVerifiedSimilarity?: number;
+  faceVerifiedDistanceMeters?: number;
+  faceVerifiedLocationName?: string;
 }
 
 function getEntryStatusLabel(entry: Entry, status: DayStatus): string {
@@ -126,9 +140,17 @@ function dayNameOf(iso: string): string {
   return DAY_WORDS[dt.getDay()];
 }
 
-function todayISO(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+function isValidCalendarISO(iso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  const [y, m, d] = iso.split('-').map((x) => parseInt(x, 10));
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+function formatWibHHMM(base: Date = new Date()): string {
+  const wib = new Date(base.getTime() + 7 * 60 * 60 * 1000);
+  return `${pad(wib.getUTCHours())}:${pad(wib.getUTCMinutes())}`;
 }
 
 function addDaysISO(iso: string, offsetDays: number): string {
@@ -191,10 +213,12 @@ export default function LaporanExcelScreen() {
   const now = new Date();
   const [selectedMonth, setSelectedMonth] = useState<string>(`${now.getMonth() + 1}`);
   const [year, setYear] = useState<number>(now.getFullYear());
+  const [currentTodayIso, setCurrentTodayIso] = useState<string>(() => todayISO());
   const [entries, setEntries] = useState<Entry[]>([]);
   const [profile, setProfile] = useState<ExcelProfile>(DEFAULT_PROFILE);
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const [modalVisible, setModalVisible] = useState(false);
   const [editing, setEditing] = useState<Entry | null>(null);
@@ -214,17 +238,21 @@ export default function LaporanExcelScreen() {
   const [profileGuideVisible, setProfileGuideVisible] = useState(false);
 
   const lastRevRef = useRef<number | null>(null);
-  const saveEntriesRef = useRef<(list: Entry[]) => Promise<void>>(async () => {});
+  const applyRemoteEntriesRef = useRef<(list: Entry[]) => Promise<void>>(async () => {});
   const entriesRef = useRef<Entry[]>([]);
   const profileRef = useRef<ExcelProfile>(DEFAULT_PROFILE);
-  const geofenceRef = useRef<GeofenceSettings | null>(null);
+  const geofencesRef = useRef<GeofenceZone[]>([]);
   const initialGuideShownRef = useRef(false);
+  const openAddSeqRef = useRef(0);
 
   const [isAdmin, setIsAdmin] = useState(false);
-  const [geofence, setGeofence] = useState<GeofenceSettings | null>(null);
+  const [currentUser, setCurrentUser] = useState<GoogleUser | null>(null);
+  const [showAttendanceFaceModal, setShowAttendanceFaceModal] = useState(false);
+  const [geofences, setGeofences] = useState<GeofenceZone[]>([]);
   const [geoStatus, setGeoStatus] = useState<GeoCheckStatus>('idle');
   const [geoCanAskAgain, setGeoCanAskAgain] = useState(true);
   const [geoDistanceMeters, setGeoDistanceMeters] = useState<number | null>(null);
+  const [geoLocationName, setGeoLocationName] = useState<string | null>(null);
 
   const profileComplete = isProfileComplete(profile);
   const missingProfileFields = getMissingProfileFields(profile);
@@ -246,17 +274,18 @@ export default function LaporanExcelScreen() {
     (async () => {
       try {
         const user = await getStoredUser();
+        setCurrentUser(user);
         setIsAdmin(user?.role === 'admin');
       } catch {}
-      const g = await fetchGeofenceSettings();
-      if (g) {
-        geofenceRef.current = g;
-        setGeofence(g);
+      const zones = await fetchGeofenceList();
+      if (zones.length > 0) {
+        geofencesRef.current = zones;
+        setGeofences(zones);
       }
     })();
   }, []);
 
-  // Sinkronisasi dua arah: tarik data absensi terbaru dari server saat revisi berubah
+  // Sinkronisasi dua arah: tarik data absensi terbaru dari server saat revisi berubah (tanpa POST balik)
   const pullAppData = useCallback(async (force = false) => {
     try {
       const st = await fetchAppDataStatus();
@@ -265,19 +294,26 @@ export default function LaporanExcelScreen() {
       const remoteApp = await fetchAppData();
       if (!remoteApp) return;
       lastRevRef.current = st.rev;
-      if (Array.isArray(remoteApp.absensiEntries) && remoteApp.absensiEntries.length > 0) {
-        await saveEntriesRef.current(remoteApp.absensiEntries as Entry[]);
+      if (Array.isArray(remoteApp.absensiEntries)) {
+        await applyRemoteEntriesRef.current(remoteApp.absensiEntries as Entry[]);
       }
       if (remoteApp.profilUser || remoteApp.absensiProfile) {
         const remoteMerged = mergeProfiles(
           normalizeProfile(remoteApp.absensiProfile),
           normalizeProfile(remoteApp.profilUser)
         );
-        const mergedProf = mergeProfiles(remoteMerged, profileRef.current);
+        const mergedProf = mergeProfiles(profileRef.current, remoteMerged);
+        if (
+          remoteApp.profilUser &&
+          Object.prototype.hasOwnProperty.call(remoteApp.profilUser, 'tanggalMasuk') &&
+          String(remoteApp.profilUser.tanggalMasuk ?? '').trim() === ''
+        ) {
+          mergedProf.tanggalMasuk = '';
+        }
         setProfile(mergedProf);
         await persistUnifiedProfileLocally(mergedProf).catch(() => {});
       }
-      if (Array.isArray(remoteApp.absensiCustomStatuses) && remoteApp.absensiCustomStatuses.length > 0) {
+      if (Array.isArray(remoteApp.absensiCustomStatuses)) {
         setCustomStatusList(remoteApp.absensiCustomStatuses);
         await AsyncStorage.setItem(CUSTOM_STATUS_KEY, JSON.stringify(remoteApp.absensiCustomStatuses)).catch(() => {});
       }
@@ -323,11 +359,18 @@ export default function LaporanExcelScreen() {
               normalizeProfile(remoteApp.absensiProfile),
               normalizeProfile(remoteApp.profilUser)
             );
-            resolvedProfile = mergeProfiles(remoteMerged, localProfile);
+            resolvedProfile = mergeProfiles(localProfile, remoteMerged);
+            if (
+              remoteApp.profilUser &&
+              Object.prototype.hasOwnProperty.call(remoteApp.profilUser, 'tanggalMasuk') &&
+              String(remoteApp.profilUser.tanggalMasuk ?? '').trim() === ''
+            ) {
+              resolvedProfile.tanggalMasuk = '';
+            }
             setProfile(resolvedProfile);
             await persistUnifiedProfileLocally(resolvedProfile).catch(() => {});
           }
-          if (Array.isArray(remoteApp.absensiCustomStatuses) && remoteApp.absensiCustomStatuses.length > 0) {
+          if (Array.isArray(remoteApp.absensiCustomStatuses)) {
             setCustomStatusList(remoteApp.absensiCustomStatuses);
             await AsyncStorage.setItem(CUSTOM_STATUS_KEY, JSON.stringify(remoteApp.absensiCustomStatuses));
           }
@@ -399,8 +442,18 @@ export default function LaporanExcelScreen() {
     await saveCustomStatuses(next);
   };
 
+  const applyRemoteEntriesLocally = useCallback(async (list: Entry[]) => {
+    setEntries(list);
+    entriesRef.current = list;
+    try {
+      await AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(list));
+    } catch {}
+  }, []);
+  applyRemoteEntriesRef.current = applyRemoteEntriesLocally;
+
   const saveEntries = useCallback(async (list: Entry[], deletedIds?: string[]) => {
     setEntries(list);
+    entriesRef.current = list;
     try {
       await AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(list));
     } catch {}
@@ -410,34 +463,35 @@ export default function LaporanExcelScreen() {
     const res = await pushAppData(payload).catch(() => null);
     if (res && Array.isArray(res.absensiEntries)) {
       setEntries(res.absensiEntries as Entry[]);
+      entriesRef.current = res.absensiEntries as Entry[];
       await AsyncStorage.setItem(ENTRIES_KEY, JSON.stringify(res.absensiEntries)).catch(() => {});
     }
     if (res && typeof res.rev === 'number') lastRevRef.current = res.rev;
   }, []);
-  saveEntriesRef.current = saveEntries;
 
-  const checkGeofence = useCallback(async (): Promise<Date | null> => {
-    const cfg = geofenceRef.current;
-    if (!cfg) {
+  const checkGeofence = useCallback(async (interactive = true): Promise<Date | null> => {
+    const zones = geofencesRef.current;
+    if (!zones || zones.length === 0) {
       setGeoStatus('idle');
       setGeoDistanceMeters(null);
+      setGeoLocationName(null);
       return null;
     }
     try {
       setGeoStatus('checking');
-      const loc = await getLocationPositionSafe();
+      const loc = await getLocationPositionSafe(interactive);
       if (!loc.ok) {
         setGeoStatus(loc.reason);
         setGeoCanAskAgain(loc.canAskAgain !== false);
         setGeoDistanceMeters(null);
         return null;
       }
-      const dist = Math.round(distanceMeters(loc.latitude, loc.longitude, cfg.lat, cfg.lng));
-      const inside = dist <= cfg.radius;
-      setGeoDistanceMeters(dist);
+      const match = findBestGeofenceMatch(loc.latitude, loc.longitude, zones, loc.accuracy);
+      setGeoDistanceMeters(match.inside ? match.distanceMeters : match.nearestDistanceMeters);
+      setGeoLocationName(match.inside ? match.matchedZone?.name || null : match.nearestZone?.name || null);
       setGeoCanAskAgain(true);
-      setGeoStatus(inside ? 'inside' : 'outside');
-      return inside ? new Date() : null;
+      setGeoStatus(match.inside ? 'inside' : 'outside');
+      return match.inside ? new Date() : null;
     } catch {
       setGeoStatus('error');
       setGeoDistanceMeters(null);
@@ -462,8 +516,7 @@ export default function LaporanExcelScreen() {
   }, []);
 
   const useManualRealtimeFallback = useCallback(() => {
-    const d = new Date();
-    const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const hhmm = formatWibHHMM();
     setFRealtimeMasuk(hhmm);
     const reasonTag =
       geoStatus === 'services_off'
@@ -474,28 +527,35 @@ export default function LaporanExcelScreen() {
     setFKeterangan((prev) => (prev.trim() ? prev : reasonTag));
   }, [geoStatus]);
 
-  const applyRealtimePresence = useCallback(async () => {
+  const applyRealtimePresence = useCallback(async (interactive = false) => {
     // Geofence sehari cukup 1 kali; Sabtu & Minggu otomatis libur tanpa cek GPS
     const iso = todayISO();
     if (isWeekendISO(iso)) {
       return;
     }
-    const list = entriesRef.current;
-    const existing = list.find((e) => e.date === iso);
+    const initialList = entriesRef.current;
+    const initialExisting = initialList.find((e) => e && e.date === iso);
     try {
-      const doneDate = await AsyncStorage.getItem(GEOFENCE_DONE_DATE_KEY);
-      if (
-        doneDate === iso ||
-        (existing && ((existing.status ?? 'masuk') !== 'masuk' || Boolean(existing.jamRealtimeMasuk)))
-      ) {
+      if (initialExisting && (initialExisting.status ?? 'masuk') !== 'masuk') {
+        await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
+        setGeoStatus('idle');
+        return;
+      }
+      if (initialExisting && Boolean(initialExisting.jamRealtimeMasuk)) {
+        await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
         setGeoStatus('inside');
         return;
       }
+      // Bersihkan flag usang (mis. sisa ganti akun) jika entri hari ini belum tercatat
+      await AsyncStorage.removeItem(GEOFENCE_DONE_DATE_KEY).catch(() => {});
     } catch {}
 
-    const nowTime = await checkGeofence();
+    const nowTime = await checkGeofence(interactive);
     if (!nowTime) return;
-    const hhmm = `${pad(nowTime.getHours())}:${pad(nowTime.getMinutes())}`;
+    const hhmm = formatWibHHMM(nowTime);
+    // Baca ulang entriesRef terbaru sesudah await GPS agar tidak menimpa edit yang baru terjadi
+    const latestList = entriesRef.current;
+    const existing = latestList.find((e) => e && e.date === iso);
     if (existing) {
       const status = existing.status ?? 'masuk';
       if (status !== 'masuk' || existing.jamRealtimeMasuk) {
@@ -503,7 +563,7 @@ export default function LaporanExcelScreen() {
         return;
       }
       await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
-      await saveEntries(list.map((e) => (e.id === existing.id ? { ...e, jamRealtimeMasuk: hhmm } : e)));
+      await saveEntries(latestList.map((e) => (e.id === existing.id ? { ...e, jamRealtimeMasuk: hhmm } : e)));
       return;
     }
     const times = getStaticTimes(iso);
@@ -518,23 +578,23 @@ export default function LaporanExcelScreen() {
       keterangan: '',
     };
     await AsyncStorage.setItem(GEOFENCE_DONE_DATE_KEY, iso).catch(() => {});
-    await saveEntries([entry, ...list]);
+    await saveEntries([entry, ...latestList]);
   }, [checkGeofence, saveEntries]);
 
   // User biasa: geofence tetap aktif & mencatat jam realtime otomatis saat tiba di lokasi,
   // meskipun data profil belum diisi (profil hanya wajib saat mengisi kegiatan / ekspor).
   useEffect(() => {
-    if (isAdmin || !geofence || loading) return;
-    applyRealtimePresence();
-    const t = setInterval(applyRealtimePresence, 60000);
+    if (isAdmin || geofences.length === 0 || loading) return;
+    applyRealtimePresence(true);
+    const t = setInterval(() => applyRealtimePresence(false), 60000);
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        applyRealtimePresence();
+        applyRealtimePresence(false);
       }
     });
     const onVisChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        applyRealtimePresence();
+        applyRealtimePresence(false);
       }
     };
     if (Platform.OS === 'web' && typeof document !== 'undefined') {
@@ -547,7 +607,33 @@ export default function LaporanExcelScreen() {
         document.removeEventListener('visibilitychange', onVisChange);
       }
     };
-  }, [isAdmin, geofence, loading, applyRealtimePresence]);
+  }, [isAdmin, geofences.length, loading, applyRealtimePresence]);
+
+  // Perbarui tanggal hari ini secara otomatis jika melewati tengah malam (00:00)
+  // agar tanggal baru (termasuk Sabtu/Minggu Libur Otomatis) langsung muncul di posisi paling atas.
+  useEffect(() => {
+    const syncToday = () => {
+      const latest = todayISO();
+      setCurrentTodayIso((prev) => (prev === latest ? prev : latest));
+    };
+    const iv = setInterval(syncToday, 30000);
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') syncToday();
+    });
+    const onVis = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') syncToday();
+    };
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVis);
+    }
+    return () => {
+      clearInterval(iv);
+      sub.remove();
+      if (Platform.OS === 'web' && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVis);
+      }
+    };
+  }, []);
 
   const requireCompletedProfile = (): boolean => {
     if (!isProfileComplete(profileRef.current)) {
@@ -576,6 +662,7 @@ export default function LaporanExcelScreen() {
           ? 'sakit'
           : 'masuk';
     const times = getStaticTimes(defaultDate);
+    const seq = ++openAddSeqRef.current;
     setEditing(null);
     setFDate(defaultDate);
     setFUseRange(false);
@@ -590,9 +677,9 @@ export default function LaporanExcelScreen() {
     setFKeterangan('');
     setModalVisible(true);
     if (!isAdmin && defaultDate === today && resolvedStatus === 'masuk') {
-      const nowTime = geoStatus === 'inside' ? new Date() : await checkGeofence();
-      if (nowTime) {
-        setFRealtimeMasuk(`${pad(nowTime.getHours())}:${pad(nowTime.getMinutes())}`);
+      const nowTime = geoStatus === 'inside' ? new Date() : await checkGeofence(true);
+      if (nowTime && openAddSeqRef.current === seq) {
+        setFRealtimeMasuk(formatWibHHMM(nowTime));
       }
     }
   };
@@ -605,12 +692,12 @@ export default function LaporanExcelScreen() {
   };
 
   const setRealtimeToNow = () => {
-    const d = new Date();
-    setFRealtimeMasuk(`${pad(d.getHours())}:${pad(d.getMinutes())}`);
+    setFRealtimeMasuk(formatWibHHMM());
   };
 
   const openEdit = (item: Entry) => {
     if (!requireCompletedProfile()) return;
+    openAddSeqRef.current += 1;
     setEditing(item);
     setFDate(item.date);
     setFUseRange(false);
@@ -627,19 +714,21 @@ export default function LaporanExcelScreen() {
   };
 
   const closeModal = () => {
+    openAddSeqRef.current += 1;
     setModalVisible(false);
     setEditing(null);
   };
 
   const handleSubmit = async () => {
+    if (submitting) return;
     const isMasuk = fStatus === 'masuk';
     const isCustom = fStatus === 'custom';
     // Untuk status non-masuk (Kegiatan Sekolah, Izin, Sakit, Tanpa Keterangan, Libur, Custom),
     // peserta boleh menentukan tanggal / rentang tanggal (mis. kegiatan sekolah 1 minggu).
     const canPickDates = isAdmin || !isMasuk;
     const finalDate = canPickDates ? fDate.trim() : editing?.date ?? todayISO();
-    if (!finalDate || !/^\d{4}-\d{2}-\d{2}$/.test(finalDate)) {
-      showAlert('Format Tanggal Salah', 'Gunakan format YYYY-MM-DD, contoh: 2026-08-10');
+    if (!finalDate || !isValidCalendarISO(finalDate)) {
+      showAlert('Tanggal Tidak Valid', 'Gunakan tanggal kalender valid dengan format YYYY-MM-DD, contoh: 2026-08-10');
       return;
     }
     if (
@@ -664,72 +753,107 @@ export default function LaporanExcelScreen() {
     }
 
     const customText = isCustom ? fCustomStatus.trim() : '';
-    const buildEntryForDate = (dateIso: string, existingId?: string): Entry => {
+    const buildEntryForDate = (dateIso: string, existing?: Entry | null): Entry => {
       const staticTimes = getStaticTimes(dateIso);
+      // Metadata verifikasi wajah hanya valid jika status tetap 'masuk'
+      const preservedFaceMeta =
+        isMasuk && existing?.faceVerified
+          ? {
+              faceVerified: true,
+              faceVerifiedAt: existing.faceVerifiedAt,
+              faceVerifiedTime: existing.faceVerifiedTime,
+              faceVerifiedSimilarity: existing.faceVerifiedSimilarity,
+              faceVerifiedDistanceMeters: existing.faceVerifiedDistanceMeters,
+              faceVerifiedLocationName: existing.faceVerifiedLocationName,
+            }
+          : {};
       return {
-        id: existingId ?? `${Date.now()}_${dateIso}_${Math.random().toString(36).slice(2, 6)}`,
+        id: existing?.id ?? `${Date.now()}_${dateIso}_${Math.random().toString(36).slice(2, 6)}`,
         date: dateIso,
         status: fStatus,
         customStatus: isCustom ? customText : undefined,
         jamStatikMasuk: isMasuk ? staticTimes.masuk : '',
-        jamRealtimeMasuk: isMasuk ? fRealtimeMasuk.trim() : '',
+        jamRealtimeMasuk: isMasuk
+          ? (!isAdmin && existing?.jamRealtimeMasuk ? existing.jamRealtimeMasuk : fRealtimeMasuk.trim())
+          : '',
         jamKeluar: isMasuk ? staticTimes.keluar : '',
         kegiatan: isMasuk ? fKegiatan.trim() : isCustom ? customText : STATUS_LABEL[fStatus],
         keterangan: fKeterangan.trim(),
+        ...preservedFaceMeta,
       };
     };
 
-    if (editing) {
-      const item = buildEntryForDate(finalDate, editing.id);
-      const list = entries.map((e) => (e.id === editing.id ? item : e));
-      await saveEntries(list);
-      closeModal();
-      return;
-    }
-
-    if (!isMasuk && fUseRange) {
-      const endIso = fEndDate.trim();
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(endIso) || endIso < finalDate) {
-        showAlert('Rentang Tanggal Tidak Valid', 'Tanggal selesai harus sama atau setelah tanggal mulai (YYYY-MM-DD).');
+    setSubmitting(true);
+    try {
+      if (editing) {
+        if (isWeekendISO(finalDate)) {
+          showAlert(
+            'Sabtu & Minggu Libur Otomatis',
+            `Tanggal ${formatDisplayDate(finalDate)} (${dayNameOf(finalDate)}) otomatis tercatat Libur dan tidak perlu diisi lagi.`
+          );
+          return;
+        }
+        const duplicate = entries.find((e) => e.date === finalDate && e.id !== editing.id);
+        if (duplicate) {
+          showAlert(
+            'Tanggal Sudah Ada',
+            `Sudah ada catatan absensi pada tanggal ${formatDisplayDate(finalDate)}. Edit entri tanggal tersebut secara langsung.`
+          );
+          return;
+        }
+        const item = buildEntryForDate(finalDate, editing);
+        const list = entries.map((e) => (e.id === editing.id ? item : e));
+        await saveEntries(list);
+        closeModal();
         return;
       }
-      // Sabtu & Minggu otomatis Libur, jadi selalu dilewati saat isi rentang multi-hari
-      const dates = expandDateRange(finalDate, endIso, true);
-      if (dates.length === 0) {
-        showAlert('Hanya Akhir Pekan', 'Rentang tanggal hanya berisi hari Sabtu & Minggu yang sudah otomatis Libur.');
+
+      if (!isMasuk && fUseRange) {
+        const endIso = fEndDate.trim();
+        if (!isValidCalendarISO(endIso) || endIso < finalDate) {
+          showAlert('Rentang Tanggal Tidak Valid', 'Tanggal selesai harus tanggal kalender valid yang sama atau setelah tanggal mulai (YYYY-MM-DD).');
+          return;
+        }
+        // Sabtu & Minggu otomatis Libur, jadi selalu dilewati saat isi rentang multi-hari
+        const dates = expandDateRange(finalDate, endIso, true);
+        if (dates.length === 0) {
+          showAlert('Hanya Akhir Pekan', 'Rentang tanggal hanya berisi hari Sabtu & Minggu yang sudah otomatis Libur.');
+          return;
+        }
+        const byDate = new Map<string, Entry>();
+        for (const e of entries) byDate.set(e.date, e);
+        for (const d of dates) {
+          const prev = byDate.get(d);
+          byDate.set(d, buildEntryForDate(d, prev));
+        }
+        const list = Array.from(byDate.values());
+        await saveEntries(list);
+        closeModal();
+        showAlert(
+          'Tersimpan Multi-Hari',
+          `${dates.length} hari kerja dengan status "${isCustom ? customText : STATUS_LABEL[fStatus]}" berhasil dicatat (Sabtu & Minggu otomatis Libur).`
+        );
         return;
       }
-      const byDate = new Map<string, Entry>();
-      for (const e of entries) byDate.set(e.date, e);
-      for (const d of dates) {
-        const prev = byDate.get(d);
-        byDate.set(d, buildEntryForDate(d, prev?.id));
+
+      if (isWeekendISO(finalDate)) {
+        showAlert(
+          'Sabtu & Minggu Libur Otomatis',
+          `Tanggal ${formatDisplayDate(finalDate)} (${dayNameOf(finalDate)}) otomatis tercatat Libur dan tidak perlu diisi lagi.`
+        );
+        return;
       }
-      const list = Array.from(byDate.values());
+
+      const existingSameDate = entries.find((e) => e.date === finalDate);
+      const item = buildEntryForDate(finalDate, existingSameDate);
+      const list = existingSameDate
+        ? entries.map((e) => (e.id === existingSameDate.id ? item : e))
+        : [item, ...entries];
       await saveEntries(list);
       closeModal();
-      showAlert(
-        'Tersimpan Multi-Hari',
-        `${dates.length} hari kerja dengan status "${isCustom ? customText : STATUS_LABEL[fStatus]}" berhasil dicatat (Sabtu & Minggu otomatis Libur).`
-      );
-      return;
+    } finally {
+      setSubmitting(false);
     }
-
-    if (isWeekendISO(finalDate)) {
-      showAlert(
-        'Sabtu & Minggu Libur Otomatis',
-        `Tanggal ${formatDisplayDate(finalDate)} (${dayNameOf(finalDate)}) otomatis tercatat Libur dan tidak perlu diisi lagi.`
-      );
-      return;
-    }
-
-    const existingSameDate = entries.find((e) => e.date === finalDate);
-    const item = buildEntryForDate(finalDate, existingSameDate?.id);
-    const list = existingSameDate
-      ? entries.map((e) => (e.id === existingSameDate.id ? item : e))
-      : [item, ...entries];
-    await saveEntries(list);
-    closeModal();
   };
 
   const deleteEntry = (item: Entry) => {
@@ -745,24 +869,30 @@ export default function LaporanExcelScreen() {
 
   const monthEntries = entries
     .filter((e) => {
-      if (!e.date.includes('-')) return false;
+      if (!e || typeof e.date !== 'string' || !e.date.includes('-')) return false;
       const [y, m] = e.date.split('-').map((x) => parseInt(x, 10));
       return y === year && m === parseInt(selectedMonth, 10);
     })
     .sort((a, b) => a.date.localeCompare(b.date));
 
-  // Semua tanggal dalam bulan terpilih tetap ditampilkan.
-  // Tanggal sebelum "tanggal masuk" dibiarkan kosong (peserta baru belum bergabung).
+  // Daftar tanggal untuk ekspor Excel resmi tetap urut kronologis 1..akhir bulan.
+  // Daftar tampilan di layar (displayRows):
+  // 1) Tanggal masa depan (> hari ini) belum ditampilkan sampai harinya tiba (kecuali jika sudah ada entri tersimpan),
+  //    dan begitu hari Sabtu/Minggu tiba, otomatis muncul bertuliskan Libur Otomatis.
+  // 2) Diurutkan terbalik: tanggal paling baru (mis. tgl 20 atau tgl 30/31) di paling atas, tanggal 1 di paling bawah.
   const monthNum = parseInt(selectedMonth, 10);
   const daysInMonth = new Date(year, monthNum, 0).getDate();
   const entryByDate = new Map(monthEntries.map((e) => [e.date, e]));
-  const displayRows = Array.from({ length: daysInMonth }, (_, i) => {
+  const exportRows = Array.from({ length: daysInMonth }, (_, i) => {
     const date = `${year}-${pad(monthNum)}-${pad(i + 1)}`;
     const isWeekend = isWeekendISO(date);
     const entry = entryByDate.get(date) ?? null;
     const beforeJoin = !!profile.tanggalMasuk && date < profile.tanggalMasuk;
     return { date, entry, beforeJoin, isWeekend };
   });
+  const displayRows = exportRows
+    .filter((row) => row.date <= currentTodayIso || !!row.entry)
+    .sort((a, b) => b.date.localeCompare(a.date));
   const monthHasJoinDate = !!profile.tanggalMasuk && profile.tanggalMasuk.startsWith(`${year}-${pad(monthNum)}-`);
 
   const handleExport = async () => {
@@ -845,7 +975,7 @@ export default function LaporanExcelScreen() {
       pushRow([BLANK, 'UNIT PENEMPATAN', BLANK, `: ${profile.unit}`, BLANK, BLANK, BLANK], [null, infoLabelStyle, null, infoValueStyle, null, null, null]);
       pushRow([BLANK, 'PERIODE MAGANG', BLANK, `: ${profile.periode}`, BLANK, BLANK, BLANK], [null, infoLabelStyle, null, infoValueStyle, null, null, null]);
       pushRow([BLANK, 'TANGGAL', 'JAM', BLANK, BLANK, 'KEGIATAN', 'KETERANGAN'], [null, headStyle, headStyle, headStyle, headStyle, headStyle, headStyle]);
-      pushRow([BLANK, BLANK, 'MASUK', 'KELUAR', 'Real-time', BLANK, BLANK], [null, headStyle, headStyle, headStyle, headStyle, null, null]);
+      pushRow([BLANK, BLANK, 'MASUK', 'KELUAR', 'Real-time', BLANK, BLANK], [null, headStyle, headStyle, headStyle, headStyle, headStyle, headStyle]);
 
       const merges: any[] = [
         { s: { r: 0, c: 0 }, e: { r: 0, c: 6 } },
@@ -869,7 +999,7 @@ export default function LaporanExcelScreen() {
         return (h * 60 + m) / (24 * 60);
       };
 
-      for (const row of displayRows) {
+      for (const row of exportRows) {
         if (row.isWeekend && !row.beforeJoin) {
           // Sabtu & Minggu otomatis tercatat Libur di Excel tanpa perlu diisi manual
           const rIndex = aoa.length;
@@ -948,8 +1078,11 @@ export default function LaporanExcelScreen() {
         }
       }
 
+      const todayParts = currentTodayIso.split('-').map((x) => parseInt(x, 10));
+      const isCurrentExportMonth = todayParts[0] === year && todayParts[1] === monthNum;
+      const sigDay = isCurrentExportMonth ? Math.min(todayParts[2] || daysInMonth, daysInMonth) : daysInMonth;
       pushRow(Array(COLS).fill(BLANK), Array(COLS).fill(null));
-      pushRow([BLANK, BLANK, BLANK, BLANK, `Pontianak, ${pad(now.getDate())} ${monthLabel} ${year}`, BLANK, BLANK], Array(COLS).fill(infoValueStyle));
+      pushRow([BLANK, BLANK, BLANK, BLANK, `Pontianak, ${pad(sigDay)} ${monthLabel} ${year}`, BLANK, BLANK], Array(COLS).fill(infoValueStyle));
       pushRow(Array(COLS).fill(BLANK), Array(COLS).fill(null));
       pushRow([BLANK, 'Menyetujui, ', BLANK, BLANK, 'Membuat,', BLANK, BLANK], [null, infoValueStyle, null, null, infoValueStyle, null, null]);
       pushRow([BLANK, 'Pembimbing', BLANK, BLANK, 'Peserta', BLANK, BLANK], [null, infoValueStyle, null, null, infoValueStyle, null, null]);
@@ -1087,7 +1220,7 @@ export default function LaporanExcelScreen() {
             </Pressable>
           </View>
         )}
-        {!isAdmin && geofence && (geoStatus === 'denied' || geoStatus === 'services_off') && (
+        {!isAdmin && geofences.length > 0 && (geoStatus === 'denied' || geoStatus === 'services_off') && (
           <View
             style={[
               styles.profileAlertBanner,
@@ -1127,7 +1260,7 @@ export default function LaporanExcelScreen() {
                   </Text>
                 </Pressable>
                 <Pressable
-                  onPress={applyRealtimePresence}
+                  onPress={() => applyRealtimePresence(true)}
                   style={[
                     styles.profileAlertBtn,
                     {
@@ -1231,7 +1364,7 @@ export default function LaporanExcelScreen() {
             icon="file-excel"
             onPress={handleExport}
             loading={exporting}
-            disabled={exporting || totalEntries === 0}
+            disabled={exporting || (totalEntries === 0 && !monthHasJoinDate)}
             style={[styles.exportBtn, { backgroundColor: '#1D6F42' }]}
             contentStyle={{ paddingVertical: 4 }}
           >
@@ -1246,6 +1379,19 @@ export default function LaporanExcelScreen() {
           data={displayRows}
           keyExtractor={(row) => row.date}
           contentContainerStyle={{ paddingHorizontal: horizontalPadding, paddingBottom: 90, paddingTop: 4 }}
+          ListEmptyComponent={
+            <Card style={[styles.itemCard, { backgroundColor: theme.card, marginTop: 8 }]}>
+              <Card.Content style={{ alignItems: 'center', paddingVertical: 26, gap: 6 }}>
+                <Ionicons name="calendar-outline" size={28} color={theme.textMuted} />
+                <Text style={{ fontSize: 13.5, fontWeight: '700', color: theme.text, textAlign: 'center' }}>
+                  Belum Ada Tanggal Absensi
+                </Text>
+                <Text style={{ fontSize: 12, color: theme.textSecondary, textAlign: 'center', lineHeight: 17 }}>
+                  Tanggal absensi (termasuk Libur Sabtu/Minggu) akan muncul otomatis sesuai hari berjalan.
+                </Text>
+              </Card.Content>
+            </Card>
+          }
           renderItem={({ item: row }) => {
             if (row.isWeekend && !row.beforeJoin) {
               const liburAccent = '#F59E0B';
@@ -1288,7 +1434,7 @@ export default function LaporanExcelScreen() {
               );
             }
             if (!row.entry) {
-              const isToday = row.date === todayISO();
+              const isToday = row.date === currentTodayIso;
               const isNonTodayUser = !isAdmin && !isToday;
               const canFill = !row.beforeJoin;
               return (
@@ -1322,41 +1468,30 @@ export default function LaporanExcelScreen() {
                       </View>
                     </View>
                     {canFill && (
-                      <Pressable
-                        onPress={() => openAdd(row.date, isNonTodayUser ? 'sakit' : 'masuk')}
-                        style={[
-                          styles.fillBlankBtn,
-                          {
-                            borderColor: !profileComplete
-                              ? theme.warning
-                              : isNonTodayUser
-                                ? '#EF4444'
-                                : theme.primary,
-                          },
-                        ]}
-                      >
-                        <Ionicons
-                          name={
-                            !profileComplete
-                              ? 'lock-closed-outline'
-                              : isNonTodayUser
-                                ? 'medkit-outline'
-                                : 'add-circle-outline'
-                          }
-                          size={14}
-                          color={
-                            !profileComplete
-                              ? theme.warning
-                              : isNonTodayUser
-                                ? '#EF4444'
-                                : theme.primary
-                          }
-                        />
-                        <Text
+                      <View style={{ gap: 6 }}>
+                        {isToday && !isAdmin && currentUser && (
+                          <Pressable
+                            onPress={() => setShowAttendanceFaceModal(true)}
+                            style={[
+                              styles.fillBlankBtn,
+                              {
+                                backgroundColor: '#2563EB',
+                                borderColor: '#2563EB',
+                              },
+                            ]}
+                          >
+                            <Ionicons name="scan" size={14} color="#FFFFFF" />
+                            <Text style={[styles.actionBtnText, { color: '#FFFFFF' }]}>
+                              Verifikasi Wajah &amp; Lokasi di Kantor
+                            </Text>
+                          </Pressable>
+                        )}
+                        <Pressable
+                          onPress={() => openAdd(row.date, isNonTodayUser ? 'sakit' : 'masuk')}
                           style={[
-                            styles.actionBtnText,
+                            styles.fillBlankBtn,
                             {
-                              color: !profileComplete
+                              borderColor: !profileComplete
                                 ? theme.warning
                                 : isNonTodayUser
                                   ? '#EF4444'
@@ -1364,13 +1499,43 @@ export default function LaporanExcelScreen() {
                             },
                           ]}
                         >
-                          {!profileComplete
-                            ? 'Lengkapi profil dulu untuk isi absensi'
-                            : isNonTodayUser
-                              ? 'Isi Sakit / Izin / Ket. Tidak Masuk'
-                              : 'Isi absensi tanggal ini'}
-                        </Text>
-                      </Pressable>
+                          <Ionicons
+                            name={
+                              !profileComplete
+                                ? 'lock-closed-outline'
+                                : isNonTodayUser
+                                  ? 'medkit-outline'
+                                  : 'add-circle-outline'
+                            }
+                            size={14}
+                            color={
+                              !profileComplete
+                                ? theme.warning
+                                : isNonTodayUser
+                                  ? '#EF4444'
+                                  : theme.primary
+                            }
+                          />
+                          <Text
+                            style={[
+                              styles.actionBtnText,
+                              {
+                                color: !profileComplete
+                                  ? theme.warning
+                                  : isNonTodayUser
+                                    ? '#EF4444'
+                                    : theme.primary,
+                              },
+                            ]}
+                          >
+                            {!profileComplete
+                              ? 'Lengkapi profil dulu untuk isi absensi'
+                              : isNonTodayUser
+                                ? 'Isi Sakit / Izin / Ket. Tidak Masuk'
+                                : 'Isi absensi tanggal ini'}
+                          </Text>
+                        </Pressable>
+                      </View>
                     )}
                   </Card.Content>
                 </Card>
@@ -1445,6 +1610,46 @@ export default function LaporanExcelScreen() {
                       {item.kegiatan?.trim() || 'Hadir di lokasi (kegiatan belum diisi — ketuk Edit setelah melengkapi profil)'}
                     </Text>
                   </View>
+                  {item.faceVerified ? (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        marginTop: 7,
+                        paddingHorizontal: 9,
+                        paddingVertical: 5,
+                        borderRadius: 9,
+                        backgroundColor: isDark ? 'rgba(16, 185, 129, 0.16)' : '#ECFDF5',
+                        borderWidth: 1,
+                        borderColor: isDark ? 'rgba(52, 211, 153, 0.35)' : '#A7F3D0',
+                      }}
+                    >
+                      <Ionicons name="shield-checkmark" size={13} color="#10B981" />
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: isDark ? '#6EE7B7' : '#047857', flex: 1 }}>
+                        Wajah &amp; lokasi terverifikasi
+                        {item.faceVerifiedLocationName ? ` (${item.faceVerifiedLocationName})` : ''}
+                        {item.faceVerifiedTime ? ` pukul ${item.faceVerifiedTime} WIB` : ''}
+                      </Text>
+                    </View>
+                  ) : item.date === currentTodayIso && !isAdmin && currentUser ? (
+                    <Pressable
+                      onPress={() => setShowAttendanceFaceModal(true)}
+                      style={[
+                        styles.fillBlankBtn,
+                        {
+                          marginTop: 7,
+                          backgroundColor: '#0284C7',
+                          borderColor: '#0284C7',
+                        },
+                      ]}
+                    >
+                      <Ionicons name="scan" size={14} color="#FFFFFF" />
+                      <Text style={[styles.actionBtnText, { color: '#FFFFFF' }]}>
+                        Verifikasi Wajah Absensi (Jam {item.jamRealtimeMasuk || 'datang'} tetap)
+                      </Text>
+                    </Pressable>
+                  ) : null}
                   {item.keterangan ? (
                     <Text style={[styles.itemKet, { color: theme.textSecondary }]}>Ket: {item.keterangan}</Text>
                   ) : null}
@@ -1586,10 +1791,10 @@ export default function LaporanExcelScreen() {
                   </View>
                   <View style={styles.rangePresetRow}>
                     {[
-                      { label: '1 Hari', days: 1, skipWe: false },
-                      { label: '3 Hari', days: 3, skipWe: false },
-                      { label: '5 Hari (Kerja)', days: 5, skipWe: true },
-                      { label: '7 Hari (1 Minggu)', days: 7, skipWe: false },
+                      { label: '1 Hari', days: 1 },
+                      { label: '3 Hari', days: 3 },
+                      { label: '5 Hari Kerja', days: 5 },
+                      { label: '1 Minggu', days: 7 },
                     ].map((p) => {
                       const targetEnd =
                         p.days === 1
@@ -1599,7 +1804,7 @@ export default function LaporanExcelScreen() {
                             : addDaysISO(fDate, p.days - 1);
                       const active =
                         (p.days === 1 && !fUseRange) ||
-                        (p.days > 1 && fUseRange && fEndDate === targetEnd && fSkipWeekends === p.skipWe);
+                        (p.days > 1 && fUseRange && fEndDate === targetEnd);
                       return (
                         <Pressable
                           key={p.label}
@@ -1609,7 +1814,7 @@ export default function LaporanExcelScreen() {
                               setFEndDate(fDate);
                             } else {
                               setFUseRange(true);
-                              setFSkipWeekends(p.skipWe);
+                              setFSkipWeekends(true);
                               setFEndDate(
                                 p.days === 5 ? addDaysISO(fDate, 6) : addDaysISO(fDate, p.days - 1)
                               );
@@ -1701,7 +1906,7 @@ export default function LaporanExcelScreen() {
                     {isAdmin && (
                       <Button
                         mode="outlined"
-                        icon="time"
+                        icon="clock-outline"
                         onPress={setRealtimeToNow}
                         style={{ borderRadius: 10, borderColor: theme.primary }}
                         textColor={theme.primary}
@@ -1760,13 +1965,13 @@ export default function LaporanExcelScreen() {
                         />
                         <Text style={[styles.noteText, { color: theme.text, flex: 1 }]}>
                           {geoStatus === 'inside'
-                            ? 'Anda berada di lokasi magang. Jam realtime terisi otomatis.'
+                            ? `Anda berada di area ${geoLocationName || 'lokasi magang'}. Jam realtime terisi otomatis.`
                             : geoStatus === 'outside'
                             ? `Anda di luar area magang${
-                                geoDistanceMeters != null && geofence
-                                  ? ` (~${geoDistanceMeters}m, batas ${geofence.radius}m)`
+                                geoDistanceMeters != null && geofences.length > 0
+                                  ? ` (terdekat: ${geoLocationName || geofences[0].name} ~${geoDistanceMeters}m)`
                                   : ''
-                              }. Jam realtime akan terisi otomatis saat tiba di lokasi.`
+                              }. Jam realtime akan terisi otomatis saat tiba di kantor/terminal.`
                             : geoStatus === 'denied'
                             ? 'Izin akses lokasi ditolak. Aktifkan izin lokasi di pengaturan atau catat jam manual di bawah agar tetap bisa absen.'
                             : geoStatus === 'services_off'
@@ -1777,14 +1982,12 @@ export default function LaporanExcelScreen() {
                             ? 'Gagal membaca sinyal GPS. Coba cek lagi atau catat jam manual di bawah.'
                             : 'Lokasi magang belum diatur admin.'}
                         </Text>
-                        {geofence && (
+                        {geofences.length > 0 && (
                           <Pressable
                             onPress={async () => {
-                              const nowTime = await checkGeofence();
+                              const nowTime = await checkGeofence(true);
                               if (nowTime) {
-                                setFRealtimeMasuk(
-                                  `${pad(nowTime.getHours())}:${pad(nowTime.getMinutes())}`
-                                );
+                                setFRealtimeMasuk(formatWibHHMM(nowTime));
                               }
                             }}
                             hitSlop={6}
@@ -1802,7 +2005,14 @@ export default function LaporanExcelScreen() {
                               mode="outlined"
                               compact
                               icon="cog-outline"
-                              onPress={openLocationSettings}
+                              onPress={async () => {
+                                if (Platform.OS !== 'web' && geoStatus === 'denied' && geoCanAskAgain) {
+                                  const nowTime = await checkGeofence(true);
+                                  if (nowTime) setFRealtimeMasuk(formatWibHHMM(nowTime));
+                                } else {
+                                  openLocationSettings();
+                                }
+                              }}
                               textColor={isDark ? '#FCA5A5' : '#DC2626'}
                               style={{ borderRadius: 9, borderColor: isDark ? '#F87171' : '#FCA5A5' }}
                             >
@@ -1978,8 +2188,10 @@ export default function LaporanExcelScreen() {
               <Button
                 mode="contained"
                 onPress={handleSubmit}
+                loading={submitting}
                 style={[styles.saveButton, { backgroundColor: theme.primary }]}
                 disabled={
+                  submitting ||
                   !fDate.trim() ||
                   (fStatus === 'masuk' && !fKegiatan.trim()) ||
                   (fStatus === 'custom' && !fCustomStatus.trim())
@@ -2071,6 +2283,34 @@ export default function LaporanExcelScreen() {
           </View>
         </View>
       </Modal>
+
+      {showAttendanceFaceModal && currentUser && (
+        <Modal
+          visible={showAttendanceFaceModal}
+          animationType="slide"
+          onRequestClose={() => setShowAttendanceFaceModal(false)}
+        >
+          <FaceVerificationScreen
+            pending={{ mode: 'attendance_verify', pendingToken: '', user: currentUser }}
+            onSuccess={() => {
+              setShowAttendanceFaceModal(false);
+            }}
+            onAttendanceVerified={(attRes) => {
+              setShowAttendanceFaceModal(false);
+              if (Array.isArray(attRes.absensiEntries)) {
+                setEntries(attRes.absensiEntries as Entry[]);
+                entriesRef.current = attRes.absensiEntries as Entry[];
+              }
+              fetchAppDataStatus()
+                .then((st) => {
+                  if (st) lastRevRef.current = st.rev;
+                })
+                .catch(() => {});
+            }}
+            onCancel={() => setShowAttendanceFaceModal(false)}
+          />
+        </Modal>
+      )}
     </SafeAreaView>
   );
 }

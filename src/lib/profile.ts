@@ -92,7 +92,15 @@ export async function syncUnifiedProfileFromRemote(
       ? normalizeProfile(remoteApp.absensiProfile)
       : DEFAULT_UNIFIED_PROFILE;
     const remoteMerged = mergeProfiles(remoteAbsensi, remoteUser);
-    const combined = mergeProfiles(remoteMerged, local);
+    const combined = mergeProfiles(local, remoteMerged);
+    // Jika server secara eksplisit mengosongkan field opsional tanggalMasuk, ikuti server
+    if (
+      remoteApp.profilUser &&
+      Object.prototype.hasOwnProperty.call(remoteApp.profilUser, 'tanggalMasuk') &&
+      String(remoteApp.profilUser.tanggalMasuk ?? '').trim() === ''
+    ) {
+      combined.tanggalMasuk = '';
+    }
 
     const changed = JSON.stringify(combined) !== JSON.stringify(local);
     if (changed) {
@@ -129,7 +137,7 @@ export async function saveUnifiedProfile(profile: UnifiedProfile): Promise<Unifi
     tanggalMasuk: profile.tanggalMasuk.trim(),
   };
   await persistUnifiedProfileLocally(clean);
-  pushAppData({
+  await pushAppData({
     profilUser: { name: clean.nama, ...clean },
     absensiProfile: clean,
   }).catch(() => {});

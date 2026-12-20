@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { useColorScheme } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
@@ -85,16 +85,22 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const systemScheme = useColorScheme();
   const [manualPref, setManualPref] = useState<'dark' | 'light' | null>(null);
   const [isDark, setIsDark] = useState<boolean>(systemScheme === 'dark');
+  const userToggledRef = useRef(false);
 
   useEffect(() => {
+    let active = true;
     AsyncStorage.getItem(THEME_KEY)
       .then((saved) => {
+        if (!active || userToggledRef.current) return;
         if (saved === 'dark' || saved === 'light') {
           setManualPref(saved);
           setIsDark(saved === 'dark');
         }
       })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Dark mode otomatis: ikut pengaturan sistem selama user belum memilih manual
@@ -105,15 +111,15 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, [systemScheme, manualPref]);
 
   const toggleTheme = () => {
-    setIsDark((prev) => {
-      const next = !prev;
-      setManualPref(next ? 'dark' : 'light');
-      AsyncStorage.setItem(THEME_KEY, next ? 'dark' : 'light').catch(() => {});
-      return next;
-    });
+    userToggledRef.current = true;
+    const next = !isDark;
+    setIsDark(next);
+    setManualPref(next ? 'dark' : 'light');
+    AsyncStorage.setItem(THEME_KEY, next ? 'dark' : 'light').catch(() => {});
   };
 
   const setDarkMode = (val: boolean) => {
+    userToggledRef.current = true;
     setIsDark(val);
     setManualPref(val ? 'dark' : 'light');
     AsyncStorage.setItem(THEME_KEY, val ? 'dark' : 'light').catch(() => {});

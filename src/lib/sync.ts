@@ -73,11 +73,23 @@ export interface AppServerData {
 
 const TIMEOUT_MS = 15000;
 
+function isLocalOrLanHost(host: string): boolean {
+  const clean = host.split('/')[0].split(':')[0].toLowerCase();
+  return (
+    clean === 'localhost' ||
+    clean === '127.0.0.1' ||
+    clean === '[::1]' ||
+    clean.startsWith('10.') ||
+    clean.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(clean)
+  );
+}
+
 function normalizeUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return '';
-  if (!/^https?:\/\//i.test(trimmed)) return `http://${trimmed}`;
-  return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return isLocalOrLanHost(trimmed) ? `http://${trimmed}` : `https://${trimmed}`;
 }
 
 function buildActionUrl(base: string, action: string): string {
@@ -93,12 +105,18 @@ async function authHeaders(): Promise<Record<string, string>> {
   return {};
 }
 
-async function fetchWithTimeout(url: string, init?: RequestInit, timeout = TIMEOUT_MS): Promise<Response> {
+async function fetchJsonWithTimeout<T = any>(
+  url: string,
+  init?: RequestInit,
+  timeout = TIMEOUT_MS
+): Promise<{ ok: boolean; status: number; data: T | null }> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeout);
   try {
     const headers = { ...(init?.headers || {}), ...(await authHeaders()) };
-    return await fetch(url, { ...init, headers, redirect: 'follow', signal: ctrl.signal });
+    const res = await fetch(url, { ...init, headers, redirect: 'follow', signal: ctrl.signal });
+    const data = res.ok ? ((await res.json().catch(() => null)) as T | null) : null;
+    return { ok: res.ok, status: res.status, data };
   } finally {
     clearTimeout(t);
   }
@@ -143,10 +161,8 @@ export async function testServer(urlOverride?: string): Promise<boolean> {
   const base = urlOverride ? normalizeUrl(urlOverride) : await getServerUrl();
   if (!base) return false;
   try {
-    const res = await fetchWithTimeout(buildActionUrl(base, 'status'), { method: 'GET' }, 10000);
-    if (!res.ok) return false;
-    const json = await res.json();
-    return Boolean(json && json.ok);
+    const { ok, data: json } = await fetchJsonWithTimeout(buildActionUrl(base, 'status'), { method: 'GET' }, 10000);
+    return Boolean(ok && json && json.ok);
   } catch {
     return false;
   }
@@ -156,9 +172,8 @@ export async function fetchStatus(): Promise<SyncStatus | null> {
   const base = await getServerUrl();
   if (!base) return null;
   try {
-    const res = await fetchWithTimeout(buildActionUrl(base, 'status'), { method: 'GET' }, 10000);
-    if (!res.ok) return null;
-    const json = await res.json();
+    const { ok, data: json } = await fetchJsonWithTimeout(buildActionUrl(base, 'status'), { method: 'GET' }, 10000);
+    if (!ok || !json) return null;
     const rev = typeof json?.revision === 'number' ? json.revision : typeof json?.rev === 'number' ? json.rev : null;
     if (rev === null) return null;
     return {
@@ -177,9 +192,8 @@ export async function fetchRemote(): Promise<SyncState | null> {
   const base = await getServerUrl();
   if (!base) return null;
   try {
-    const res = await fetchWithTimeout(buildActionUrl(base, 'getAll'), { method: 'GET' });
-    if (!res.ok) return null;
-    const json = await res.json();
+    const { ok, data: json } = await fetchJsonWithTimeout(buildActionUrl(base, 'getAll'), { method: 'GET' });
+    if (!ok || !json) return null;
     const rev = Number(json?.revision ?? json?.rev ?? 0);
     const reports: SyncItem[] = Array.isArray(json?.reports) ? json.reports : [];
     const deletions: SyncDeletion[] = Array.isArray(json?.deletions)
@@ -203,9 +217,8 @@ export async function fetchAppData(): Promise<AppServerData | null> {
   const base = await getServerUrl();
   if (!base) return null;
   try {
-    const res = await fetchWithTimeout(buildActionUrl(base, 'app-data'), { method: 'GET' });
-    if (!res.ok) return null;
-    return (await res.json()) as AppServerData;
+    const { ok, data } = await fetchJsonWithTimeout<AppServerData>(buildActionUrl(base, 'app-data'), { method: 'GET' });
+    return ok ? data : null;
   } catch {
     return null;
   }
@@ -215,9 +228,8 @@ export async function fetchAppDataStatus(): Promise<{ rev: number } | null> {
   const base = await getServerUrl();
   if (!base) return null;
   try {
-    const res = await fetchWithTimeout(buildActionUrl(base, 'status'), { method: 'GET' }, 10000);
-    if (!res.ok) return null;
-    const json = await res.json();
+    const { ok, data: json } = await fetchJsonWithTimeout(buildActionUrl(base, 'status'), { method: 'GET' }, 10000);
+    if (!ok || !json) return null;
     const rev = typeof json?.revision === 'number' ? json.revision : typeof json?.rev === 'number' ? json.rev : null;
     return rev === null ? null : { rev };
   } catch {
@@ -225,36 +237,71 @@ export async function fetchAppDataStatus(): Promise<{ rev: number } | null> {
   }
 }
 
-export interface GeofenceSettings {
+export interface GeofenceZone {
+  id: string;
+  name: string;
   lat: number;
   lng: number;
   radius: number;
 }
 
-export async function fetchGeofenceSettings(): Promise<GeofenceSettings | null> {
+export interface GeofenceSettings {
+  id?: string;
+  name?: string;
+  lat: number;
+  lng: number;
+  radius: number;
+}
+
+export async function fetchGeofenceListSafe(): Promise<{ ok: boolean; zones: GeofenceZone[] }> {
   const base = await getServerUrl();
-  if (!base) return null;
+  if (!base) return { ok: false, zones: [] };
   try {
-    const res = await fetchWithTimeout(`${base}/settings`, { method: 'GET' }, 10000);
-    if (!res.ok) return null;
-    const json = await res.json();
-    const g = json && json.geofence;
-    if (!g || g.lat == null || g.lng == null) return null;
-    return {
-      lat: Number(g.lat),
-      lng: Number(g.lng),
-      radius: Number(g.radius) > 0 ? Number(g.radius) : 150,
-    };
+    const { ok, data: json } = await fetchJsonWithTimeout(`${base}/settings`, { method: 'GET' }, 10000);
+    if (!ok || !json) return { ok: false, zones: [] };
+    const rawList = Array.isArray(json?.geofences) && json.geofences.length > 0
+      ? json.geofences
+      : json?.geofence && json.geofence.lat != null && json.geofence.lat !== '' && json.geofence.lng != null && json.geofence.lng !== ''
+        ? [json.geofence]
+        : [];
+    const zones = rawList
+      .map((g: any, idx: number): GeofenceZone | null => {
+        if (g?.lat == null || g?.lat === '' || g?.lng == null || g?.lng === '') return null;
+        const lat = Number(g.lat);
+        const lng = Number(g.lng);
+        const radius = Number(g?.radius);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+        if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+        return {
+          id: typeof g?.id === 'string' && g.id.trim() ? g.id.trim() : `loc_${idx + 1}`,
+          name: typeof g?.name === 'string' && g.name.trim() ? g.name.trim() : idx === 0 ? 'Kantor Utama' : `Lokasi ${idx + 1}`,
+          lat,
+          lng,
+          radius: Number.isFinite(radius) && radius > 0 ? radius : 150,
+        };
+      })
+      .filter((z: GeofenceZone | null): z is GeofenceZone => z !== null);
+    return { ok: true, zones };
   } catch {
-    return null;
+    return { ok: false, zones: [] };
   }
+}
+
+export async function fetchGeofenceList(): Promise<GeofenceZone[]> {
+  const res = await fetchGeofenceListSafe();
+  return res.zones;
+}
+
+export async function fetchGeofenceSettings(): Promise<GeofenceSettings | null> {
+  const list = await fetchGeofenceList();
+  return list[0] || null;
 }
 
 export async function pushAppData(payload: Partial<AppServerData>): Promise<AppServerData | null> {
   const base = await getServerUrl();
   if (!base) return null;
   try {
-    const res = await fetchWithTimeout(
+    const { ok, data } = await fetchJsonWithTimeout<AppServerData>(
       buildActionUrl(base, 'app-data'),
       {
         method: 'POST',
@@ -263,8 +310,7 @@ export async function pushAppData(payload: Partial<AppServerData>): Promise<AppS
       },
       20000
     );
-    if (!res.ok) return null;
-    return (await res.json()) as AppServerData;
+    return ok ? data : null;
   } catch {
     return null;
   }
@@ -276,10 +322,11 @@ export async function uploadPhotoDataUri(dataUri: string, id: number | string = 
   if (!base) return dataUri;
   try {
     const commaIdx = dataUri.indexOf(',');
+    if (commaIdx < 0) return dataUri;
     const meta = dataUri.slice(0, commaIdx);
     const base64 = dataUri.slice(commaIdx + 1);
     const mime = meta.includes('png') ? 'image/png' : 'image/jpeg';
-    const res = await fetchWithTimeout(
+    const { ok, data: json } = await fetchJsonWithTimeout(
       buildActionUrl(base, 'upload-photo'),
       {
         method: 'POST',
@@ -288,11 +335,8 @@ export async function uploadPhotoDataUri(dataUri: string, id: number | string = 
       },
       30000
     );
-    if (res.ok) {
-      const json = await res.json();
-      if (json && typeof json.url === 'string' && json.url) {
-        return json.url;
-      }
+    if (ok && json && typeof json.url === 'string' && json.url) {
+      return json.url;
     }
   } catch {}
   return dataUri;
@@ -306,14 +350,31 @@ async function preparePhoto(base: string, item: SyncItem): Promise<string | unde
     return await uploadPhotoDataUri(img, item.id);
   }
   if (Platform.OS === 'web') return undefined;
-  if (!img.startsWith('file://')) return undefined;
+  if (!img.startsWith('file://') && !img.startsWith('content://')) return undefined;
   try {
-    const f = new FsFile(img);
-    if (!f.exists) return undefined;
-    const base64 = await f.base64();
-    const mime = img.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+    let base64 = '';
+    let mime = img.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+    if (img.startsWith('file://')) {
+      const f = new FsFile(img);
+      if (!f.exists) return undefined;
+      base64 = await f.base64();
+    } else {
+      const res = await fetch(img);
+      if (!res.ok) return undefined;
+      const blob = await res.blob();
+      if (blob.type && blob.type.includes('png')) mime = 'image/png';
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('READ_FAILED'));
+        reader.readAsDataURL(blob);
+      });
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx < 0) return undefined;
+      base64 = dataUrl.slice(commaIdx + 1);
+    }
     try {
-      const res = await fetchWithTimeout(
+      const { ok, data: json } = await fetchJsonWithTimeout(
         buildActionUrl(base, 'upload-photo'),
         {
           method: 'POST',
@@ -322,10 +383,7 @@ async function preparePhoto(base: string, item: SyncItem): Promise<string | unde
         },
         30000
       );
-      if (res.ok) {
-        const json = await res.json();
-        if (json && typeof json.url === 'string' && json.url) return json.url;
-      }
+      if (ok && json && typeof json.url === 'string' && json.url) return json.url;
     } catch {}
     return `data:${mime};base64,${base64}`;
   } catch {
@@ -335,7 +393,8 @@ async function preparePhoto(base: string, item: SyncItem): Promise<string | unde
 
 export async function pushSync(
   upserts: SyncItem[],
-  deletedIds: (number | string)[] = []
+  deletedIds: (number | string)[] = [],
+  onUploadedImages?: (map: Record<string, string>) => void
 ): Promise<number | null> {
   const base = await getServerUrl();
   if (!base) return null;
@@ -344,12 +403,19 @@ export async function pushSync(
     let sender = '';
     try {
       const rawProf = await AsyncStorage.getItem('profil_user');
-      if (rawProf) sender = JSON.parse(rawProf)?.name ?? '';
+      if (rawProf) {
+        const parsed = JSON.parse(rawProf);
+        sender = String(parsed?.nama || parsed?.name || '').trim();
+      }
     } catch {}
 
+    const uploadedMap: Record<string, string> = {};
     const reportsWithPhotos: SyncItem[] = [];
     for (const r of upserts) {
       const image = await preparePhoto(base, r);
+      if (image && image !== r.image && (image.startsWith('/uploads/') || image.startsWith('http://') || image.startsWith('https://'))) {
+        uploadedMap[String(r.id)] = image;
+      }
       reportsWithPhotos.push({
         ...r,
         image,
@@ -357,7 +423,7 @@ export async function pushSync(
         ownerDevice: r.ownerDevice || deviceId,
       });
     }
-    const res = await fetchWithTimeout(
+    const { ok, data: json } = await fetchJsonWithTimeout(
       buildActionUrl(base, 'push'),
       {
         method: 'POST',
@@ -373,8 +439,12 @@ export async function pushSync(
       },
       30000
     );
-    if (!res.ok) return null;
-    const json = await res.json();
+    if (!ok || !json) return null;
+    if (onUploadedImages && Object.keys(uploadedMap).length > 0) {
+      try {
+        onUploadedImages(uploadedMap);
+      } catch {}
+    }
     const rev = typeof json?.revision === 'number' ? json.revision : typeof json?.rev === 'number' ? json.rev : null;
     return rev;
   } catch {

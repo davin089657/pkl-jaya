@@ -21,10 +21,12 @@ import {
   GOOGLE_WEB_CLIENT_ID,
   getStoredUser,
   GoogleUser,
+  PendingFaceAuth,
   loginWithEmail,
   registerWithEmail,
   verifyIdTokenWithServer,
 } from '../lib/auth';
+import FaceVerificationScreen from './FaceVerificationScreen';
 
 const GOOGLE_CONFIGURED =
   GOOGLE_WEB_CLIENT_ID.length > 20 && !GOOGLE_WEB_CLIENT_ID.startsWith('GANTI_');
@@ -83,7 +85,9 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [gsiReady, setGsiReady] = useState(false);
+  const [gsiFailed, setGsiFailed] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [pendingFace, setPendingFace] = useState<PendingFaceAuth | null>(null);
   const gsiRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
   const enterAnim = useRef(new Animated.Value(0)).current;
@@ -131,12 +135,20 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
     setBusy(true);
     setError('');
     try {
-      const session = await verifyIdTokenWithServer(idToken);
-      if (!session) {
+      const result = await verifyIdTokenWithServer(idToken);
+      if (!result.ok) {
+        setError(result.error || 'Verifikasi Google gagal. Coba lagi.');
+        return;
+      }
+      if (result.pendingFace) {
+        setPendingFace(result.pendingFace);
+        return;
+      }
+      if (!result.session) {
         setError('Verifikasi Google gagal. Coba lagi.');
         return;
       }
-      onLogin(session.user);
+      onLogin(result.session.user);
     } catch (e: any) {
       setError(e?.message || 'Login Google gagal.');
     } finally {
@@ -146,8 +158,9 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
   };
 
   useEffect(() => {
-    if (Platform.OS !== 'web' || !GOOGLE_CONFIGURED || isLocalPreview || inAppBrowser) return;
+    if (Platform.OS !== 'web' || !GOOGLE_CONFIGURED || isLocalPreview || inAppBrowser || pendingFace) return;
     let cancelled = false;
+    setGsiFailed(false);
     const renderGsi = () => {
       const google = (window as any).google as GsiApi | undefined;
       if (!google?.accounts?.id || cancelled) return;
@@ -160,6 +173,7 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
         cancel_on_tap_outside: true,
       });
       setGsiReady(true);
+      setGsiFailed(false);
       if (gsiRef.current) {
         google.accounts.id.renderButton(gsiRef.current, {
           theme: 'outline',
@@ -170,12 +184,16 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
         });
       }
     };
+    const handleGsiError = () => {
+      if (!cancelled) setGsiFailed(true);
+    };
 
-    const existing = document.getElementById('gsi-script') as HTMLScriptElement | null;
+    let targetScript: HTMLScriptElement | null = document.getElementById('gsi-script') as HTMLScriptElement | null;
     if ((window as any).google?.accounts?.id) {
       renderGsi();
-    } else if (existing) {
-      existing.addEventListener('load', renderGsi);
+    } else if (targetScript) {
+      targetScript.addEventListener('load', renderGsi);
+      targetScript.addEventListener('error', handleGsiError);
     } else {
       const script = document.createElement('script');
       script.id = 'gsi-script';
@@ -183,12 +201,18 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
       script.async = true;
       script.defer = true;
       script.addEventListener('load', renderGsi);
+      script.addEventListener('error', handleGsiError);
       document.head.appendChild(script);
+      targetScript = script;
     }
     return () => {
       cancelled = true;
+      if (targetScript) {
+        targetScript.removeEventListener('load', renderGsi);
+        targetScript.removeEventListener('error', handleGsiError);
+      }
     };
-  }, [width]);
+  }, [width, pendingFace]);
 
   useEffect(() => {
     if (Platform.OS === 'web' || !GOOGLE_CONFIGURED) return;
@@ -234,7 +258,15 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
         tab === 'register'
           ? await registerWithEmail(cleanEmail, password, name.trim())
           : await loginWithEmail(cleanEmail, password);
-      if (!result.ok || !result.session) {
+      if (!result.ok) {
+        setError(result.error || 'Email atau password tidak sesuai.');
+        return;
+      }
+      if (result.pendingFace) {
+        setPendingFace(result.pendingFace);
+        return;
+      }
+      if (!result.session) {
         setError(result.error || 'Email atau password tidak sesuai.');
         return;
       }
@@ -281,6 +313,22 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
       showAlert('Salin Link', `Salin manual link ini lalu buka di Chrome:\n${canonicalUrl}`);
     }
   };
+
+  if (pendingFace) {
+    return (
+      <FaceVerificationScreen
+        pending={pendingFace}
+        onSuccess={(verifiedUser) => {
+          setPendingFace(null);
+          onLogin(verifiedUser);
+        }}
+        onCancel={() => {
+          setPendingFace(null);
+          setError('');
+        }}
+      />
+    );
+  }
 
   const isRegister = tab === 'register';
   const cardMaxWidth = Math.min(width - horizontalPadding * 2, wide ? 420 : 460);
@@ -463,7 +511,13 @@ export default function LoginScreen({ onLogin }: { onLogin: (user: GoogleUser) =
                 ) : Platform.OS === 'web' ? (
                   <View style={styles.gsiWrap}>
                     <div ref={(el: HTMLDivElement | null) => { gsiRef.current = el; }} style={styles.gsiTarget as any} />
-                    {!gsiReady && <Text style={styles.hintText}>Menyiapkan Google Sign-In…</Text>}
+                    {!gsiReady && (
+                      <Text style={styles.hintText}>
+                        {gsiFailed
+                          ? 'Google Sign-In gagal dimuat (periksa koneksi). Gunakan Email & Password di atas.'
+                          : 'Menyiapkan Google Sign-In…'}
+                      </Text>
+                    )}
                   </View>
                 ) : (
                   <Pressable
