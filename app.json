@@ -2,7 +2,7 @@
   "expo": {
     "name": "PKL JAYA",
     "slug": "aplikasi-magang",
-    "version": "1.4.0",
+    "version": "1.4.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -47,7 +47,7 @@
     },
     "android": {
       "package": "com.itenas.aplikasimagang",
-      "versionCode": 19,
+      "versionCode": 20,
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -81,7 +81,7 @@
       "display": "standalone"
     },
     "owner": "davindors-team",
-    "runtimeVersion": "1.4.0",
+    "runtimeVersion": "1.4.1",
     "updates": {
       "url": "https://u.expo.dev/4bb87310-d0eb-4c74-ab80-0405b1120179"
     },

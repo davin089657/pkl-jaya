@@ -721,11 +721,14 @@ export default function LaporanExcelScreen() {
 
   const handleSubmit = async () => {
     if (submitting) return;
-    const isMasuk = fStatus === 'masuk';
-    const isCustom = fStatus === 'custom';
+    const lockedVerifiedMasuk =
+      !isAdmin && Boolean(editing && editing.faceVerified && (editing.status ?? 'masuk') === 'masuk');
+    const effectiveStatus: DayStatus = lockedVerifiedMasuk ? 'masuk' : fStatus;
+    const isMasuk = effectiveStatus === 'masuk';
+    const isCustom = effectiveStatus === 'custom';
     // Untuk status non-masuk (Kegiatan Sekolah, Izin, Sakit, Tanpa Keterangan, Libur, Custom),
     // peserta boleh menentukan tanggal / rentang tanggal (mis. kegiatan sekolah 1 minggu).
-    const canPickDates = isAdmin || !isMasuk;
+    const canPickDates = !lockedVerifiedMasuk && (isAdmin || !isMasuk);
     const finalDate = canPickDates ? fDate.trim() : editing?.date ?? todayISO();
     if (!finalDate || !isValidCalendarISO(finalDate)) {
       showAlert('Tanggal Tidak Valid', 'Gunakan tanggal kalender valid dengan format YYYY-MM-DD, contoh: 2026-08-10');
@@ -770,14 +773,14 @@ export default function LaporanExcelScreen() {
       return {
         id: existing?.id ?? `${Date.now()}_${dateIso}_${Math.random().toString(36).slice(2, 6)}`,
         date: dateIso,
-        status: fStatus,
+        status: effectiveStatus,
         customStatus: isCustom ? customText : undefined,
         jamStatikMasuk: isMasuk ? staticTimes.masuk : '',
         jamRealtimeMasuk: isMasuk
           ? (!isAdmin && existing?.jamRealtimeMasuk ? existing.jamRealtimeMasuk : fRealtimeMasuk.trim())
           : '',
         jamKeluar: isMasuk ? staticTimes.keluar : '',
-        kegiatan: isMasuk ? fKegiatan.trim() : isCustom ? customText : STATUS_LABEL[fStatus],
+        kegiatan: isMasuk ? fKegiatan.trim() : isCustom ? customText : STATUS_LABEL[effectiveStatus],
         keterangan: fKeterangan.trim(),
         ...preservedFaceMeta,
       };
@@ -1161,6 +1164,9 @@ export default function LaporanExcelScreen() {
   const hadirCount = monthEntries.filter(
     (e) => (e.status ?? ((e.kegiatan || '').toLowerCase() === 'libur' ? 'libur' : 'masuk')) === 'masuk'
   ).length;
+
+  const isVerifiedMasukEdit =
+    !isAdmin && Boolean(editing && editing.faceVerified && (editing.status ?? 'masuk') === 'masuk');
 
   if (loading) {
     return (
@@ -1671,7 +1677,13 @@ export default function LaporanExcelScreen() {
               <View style={styles.cardActionRow}>
                 <Pressable onPress={() => openEdit(item)} hitSlop={6} style={[styles.actionBtn, { borderColor: theme.primary }]}>
                   <Ionicons name="pencil" size={13} color={theme.primary} />
-                  <Text style={[styles.actionBtnText, { color: theme.primary }]}>Edit</Text>
+                  <Text style={[styles.actionBtnText, { color: theme.primary }]}>
+                    {!isAdmin && isMasuk && item.faceVerified
+                      ? item.kegiatan?.trim()
+                        ? 'Edit Kegiatan'
+                        : 'Isi Kegiatan'
+                      : 'Edit'}
+                  </Text>
                 </Pressable>
                 <Pressable onPress={() => deleteEntry(item)} hitSlop={6} style={[styles.actionBtn, { borderColor: theme.danger }]}>
                   <Ionicons name="trash" size={13} color={theme.danger} />
@@ -1694,13 +1706,47 @@ export default function LaporanExcelScreen() {
           <View style={[styles.modalCard, { backgroundColor: theme.card }]}>
             <View style={styles.modalHeader}>
               <Text style={[styles.modalTitle, { color: theme.text }]}>
-                {editing ? 'Edit Data Absensi' : 'Tambah Data Absensi'}
+                {isVerifiedMasukEdit
+                  ? editing?.kegiatan?.trim()
+                    ? 'Edit Kegiatan & Keterangan'
+                    : 'Isi Kegiatan & Keterangan'
+                  : editing
+                    ? 'Edit Data Absensi'
+                    : 'Tambah Data Absensi'}
               </Text>
               <Pressable onPress={closeModal} hitSlop={8}>
                 <Ionicons name="close" size={22} color={theme.textMuted} />
               </Pressable>
             </View>
             <ScrollView showsVerticalScrollIndicator={false}>
+              {isVerifiedMasukEdit ? (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 10,
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    borderRadius: 12,
+                    marginBottom: 10,
+                    backgroundColor: isDark ? 'rgba(16, 185, 129, 0.14)' : '#ECFDF5',
+                    borderWidth: 1,
+                    borderColor: isDark ? 'rgba(52, 211, 153, 0.35)' : '#A7F3D0',
+                  }}
+                >
+                  <Ionicons name="shield-checkmark" size={20} color="#10B981" />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: isDark ? '#6EE7B7' : '#047857' }}>
+                      Masuk • Wajah Terverifikasi
+                    </Text>
+                    <Text style={{ fontSize: 11.5, color: theme.textSecondary, marginTop: 2 }}>
+                      {dayNameOf(fDate)}, {formatDisplayDate(fDate)}
+                      {editing?.jamRealtimeMasuk ? ` • Datang ${editing.jamRealtimeMasuk} WIB` : ''}
+                    </Text>
+                  </View>
+                </View>
+              ) : (
+                <>
               <Text style={[styles.label, { color: theme.text }]}>
                 {!editing && fStatus !== 'masuk' && fUseRange ? 'Tanggal Mulai' : 'Tanggal'}
               </Text>
@@ -1861,9 +1907,13 @@ export default function LaporanExcelScreen() {
                   )}
                 </View>
               )}
+                </>
+              )}
 
               {fStatus === 'masuk' ? (
                 <>
+                  {!isVerifiedMasukEdit && (
+                    <>
                   <Text style={[styles.label, { color: theme.text }]}>Waktu (Otomatis)</Text>
                   <View style={styles.rowInputs}>
                     <View style={{ flex: 1 }}>
@@ -2037,6 +2087,8 @@ export default function LaporanExcelScreen() {
                         </View>
                       )}
                     </View>
+                  )}
+                    </>
                   )}
 
                   <Text style={[styles.label, { color: theme.text }]}>Kegiatan</Text>
